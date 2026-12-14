@@ -49,8 +49,8 @@ def load_state() -> dict:
         except Exception:
             pass
     return {
-        "admins": ["Malloc","S_a_n_g_e_e"],      # Pre-seed owner and self
-        "whitelist": ["Malloc","S_a_n_g_e_e"],   # Protected from auto-kick
+        "admins": ["S_a_n_g_e_e","_s_a_n_g_e_e","___pspspsps_","Aashura","AvtrBoy","Dheerajj___","doricure","nyxaro","OG_Luis","Rith_0013","yashtachi","fudgemad50","Gyattin","hedyra","MedBrain","Qlara","Malloc"],      # Pre-seed owner and self
+        "whitelist": ["S_a_n_g_e_e","_s_a_n_g_e_e","___pspspsps_","Aashura","AvtrBoy","Dheerajj___","doricure","nyxaro","OG_Luis","Rith_0013","yashtachi","fudgemad50","Gyattin","hedyra","MedBrain","Qlara","Malloc"],   # Protected from auto-kick
         "last_seen": {},           # { "Username": unix_timestamp }
         "msg_counts": {},          # { "Username": total_messages }
     }
@@ -123,7 +123,7 @@ def ask_gemini(instruction: str, max_tokens: int = 100) -> str:
     prompt = (
         f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, cute, and slightly savage group chat bot in a Plato gaming GC. "
         f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
-        f"Keep responses punchy (1-2 short sentences max, mobile chat style, no markdown formatting or hashtags). "
+        f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
         f"Task: {instruction}"
     )
