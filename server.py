@@ -11,28 +11,27 @@ from google.genai import types
 app = FastAPI()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-# Optional shared secret so random internet traffic can't spam your Gemini key
 BOT_SECRET = os.getenv("BOT_SECRET", "")
 
-BOT_NAME = "Vinlander"
-BOT_ALIASES = ("vinlander", "vins")
+BOT_NAME = "Vinland AI"
+BOT_ALIASES = ("hurldemo82", "vinbot")
 PREFIX = "!"
-BOT_TAG_PREFIX = "AI •"
+BOT_TAG_PREFIX = "Vins 🎭•"
 
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
 
 ERROR_FALLBACKS = [
-    "Hold up, recalibrating my circuits... try again in a few seconds.",
+    "Hold up, recalibrating my charm circuits... try again in a few seconds.",
     "Brain cores overheating from this chat, cooling down... give me a sec.",
     "Patching a glitch in my matrix, ping me again in 10s.",
     "Signal lag from Valhalla, rebooting my sass module...",
 ]
 
 chat_history = deque(maxlen=15)
+recent_wyr = deque(maxlen=15)
 recently_triggered = {}
 COOLDOWN_SEC = 10.0
 
-# Active host lock: prevents duplicate replies if two phones accidentally run at once
 active_host = {"device_id": None, "last_seen": 0.0}
 HOST_TIMEOUT_SEC = 12.0
 
@@ -56,12 +55,12 @@ def is_on_cooldown(text: str) -> bool:
     return False
 
 
-def ask_gemini(instruction: str) -> str:
+def ask_gemini(instruction: str, max_tokens: int = 100) -> str:
     recent_context = "\n".join(chat_history)
     prompt = (
-        f"You are {BOT_NAME}, a witty, flirty-yet-savage group chat bot in a Plato gaming GC. "
-        f"You speak English only, if a user speaks other language or asks you to speak, reply them naturally and back to english. "
-        f"Keep responses punchy (1-2 short sentences max, mobile chat style, no markdown or hashtags). "
+        f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, and slightly cute and savage group chat bot in a Plato gaming GC. "
+        f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
+        f"Keep responses punchy (1-2 short sentences max, mobile chat style, use appropriate emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
         f"Task: {instruction}"
     )
@@ -71,7 +70,7 @@ def ask_gemini(instruction: str) -> str:
             resp = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
-                config=types.GenerateContentConfig(max_output_tokens=90),
+                config=types.GenerateContentConfig(max_output_tokens=max_tokens),
             )
             if resp.text:
                 return resp.text.strip()
@@ -82,11 +81,29 @@ def ask_gemini(instruction: str) -> str:
     return random.choice(ERROR_FALLBACKS)
 
 
+def get_last_chat_message(exclude_sender: str = "") -> str | None:
+    """Finds the most recent non-bot message in chat_history when a user omits an argument."""
+    for entry in reversed(chat_history):
+        if entry.startswith(f"{BOT_NAME}:"):
+            continue
+        if ":" in entry:
+            msg_sender, msg_text = entry.split(":", 1)
+            msg_text = msg_text.strip()
+            if not msg_text.startswith(PREFIX) and msg_sender.strip() != exclude_sender:
+                return f"{msg_sender.strip()} said: '{msg_text}'"
+    return None
+
+
+def judge_prompt(sender: str, mode_rules: str) -> str:
+    """Consolidated helper for verdict-style commands (!cap, !sop, !rizzcheck, !tier)."""
+    return ask_gemini(f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
+
+
 def process_command(sender: str, text: str) -> str | None:
     lower = text.lower()
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
-        return ask_gemini(f"Reply directly to {sender} who tagged you: '{text}'")
+        return ask_gemini(f"Reply directly to {sender} who tagged you in chat: '{text}'")
 
     if not text.startswith(PREFIX):
         return None
@@ -96,23 +113,31 @@ def process_command(sender: str, text: str) -> str | None:
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
+    # --- Direct Bot Call ---
     if cmd in BOT_ALIASES:
         if not arg:
-            return ask_gemini(f"{sender} called your name in chat. Give a witty one-liner.")
+            return ask_gemini(f"{sender} called your name in chat. Drop a flirty, witty one-liner.")
         return ask_gemini(f"{sender} says to you: '{arg}'")
 
+    # --- Help Menu ---
     if cmd == "help":
-        return "Commands:\n!help, !ai [prompt], !roast [@user], !ship [@a] [@b], or @Vyomik"
+        return (
+            "Commands:\n"
+            "!ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, or tag me"
+        )
 
+    # --- Open AI Prompt ---
     if cmd == "ai":
         if not arg:
-            return "Ask something after !ai (e.g. !ai give me a bowling tip)"
+            return "Drop a prompt after !ai (e.g. !ai give me a smooth comeback)"
         return ask_gemini(f"{sender} asks: '{arg}'")
 
+    # --- Playful Roast ---
     if cmd == "roast":
         target = arg.lstrip("@") if arg else sender
-        return ask_gemini(f"Give a funny, lighthearted roast of '{target}' based on the chat vibe.")
+        return ask_gemini(f"Give a funny, teasing, lighthearted roast of '{target}'.")
 
+    # --- Deterministic Ship Calculator ---
     if cmd == "ship":
         names = [n.lstrip("@") for n in re.split(r"\s+", arg) if n]
         if len(names) < 2:
@@ -125,7 +150,63 @@ def process_command(sender: str, text: str) -> str | None:
             else "Chaotic duo 🔥" if score > 45
             else "Pure disaster 💀"
         )
-        return f"💘 {a} x {b} = {score}% \n({vibe})"
+        return f"💘 {a} x {b} = {score}% 💘\n({vibe})"
+
+    # --- Would You Rather ---
+    if cmd == "wyr":
+        avoid_list = "; ".join(recent_wyr) if recent_wyr else "none yet"
+        theme = f"Topic: '{arg}'." if arg else "Topic: spicy gaming dilemmas, flirting/dating, or chaotic everyday choices."
+        question = ask_gemini(
+            f"Create ONE original, hilarious 'Would You Rather' question for a group chat. {theme} "
+            f"Format strictly as: 'Would you rather [Option A] OR [Option B]?' in 1-2 short sentences. "
+            f"Avoid repeating: {avoid_list}"
+        )
+        recent_wyr.append(question)
+        return f"🤔 {question}"
+
+    # --- Cap or Fact (!cap [claim] — auto-checks last message if left blank) ---
+    if cmd == "cap":
+        target_claim = f"Claim: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
+        if not target_claim:
+            return "Usage: !cap [claim] (or send it right after someone makes a bold claim!)"
+        return judge_prompt(
+            sender,
+            f"Judge this statement: {target_claim}. Start with either '🧢 CAP —' or '✅ FACT —' followed by a witty, sarcastic 1-sentence reason."
+        )
+
+    # --- Smash or Pass (!sop [prompt]) ---
+    if cmd == "sop":
+        if not arg:
+            return "Usage: !sop [character / celebrity / food / weird habit]"
+        return judge_prompt(
+            sender,
+            f"Play Smash or Pass on: '{arg}'. Start with either '🔥 SMASH —' or '💀 PASS —' followed by a flirty or hilarious 1-sentence reason."
+        )
+
+    # --- Rizz Check (!rizzcheck [pickup line] — auto-checks last message if blank) ---
+    if cmd == "rizzcheck":
+        line = f"Pickup line: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
+        if not line:
+            return "Usage: !rizzcheck [pickup line]"
+        return judge_prompt(
+            sender,
+            f"Rate this rizz: {line}. Start with a score like '💘 W RIZZ (9/10) —' or '📉 L RIZZ (1/10) —' followed by a cheeky, funny critique."
+        )
+
+    # --- Tier Ranker (!tier item1, item2, item3...) ---
+    if cmd == "tier":
+        if not arg:
+            return "Usage: !tier item1, item2, item3 (separate with commas or spaces)"
+        items = [i.strip() for i in re.split(r"[,|\n]+", arg) if i.strip()]
+        if len(items) < 2:
+            items = [i.strip() for i in arg.split() if i.strip()]
+        if len(items) < 2:
+            return "Give at least 2 things to rank! (e.g. !tier Ocho, Pool, Ludo)"
+        joined = ", ".join(items[:8])
+        return judge_prompt(
+            sender,
+            f"Rank these items into S-Tier, Mid, and Trash-Tier in 2 punchy lines with funny micro-reasons: {joined}."
+        )
 
     return None
 
