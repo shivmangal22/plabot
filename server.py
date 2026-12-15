@@ -402,8 +402,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
             return "No weekly messages tracked yet!", None
-        board = ", ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f"🏆 Weekly messages:\n{board} \nTop 10 👑🔥", None
+        board = "✨ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
+        return f" Top 10 in weekly messages:\n{board}\n🏆 Keep grinding... None
 
     if cmd == "admins":
         cfg = get_config()
@@ -437,7 +437,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return f"✨ Everyone has >= {min_msgs} msg(s) since Tue 5PM!", None
         entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"💤 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
+        return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
     if cmd == "kickinactive":
         if not is_admin(sender):
@@ -476,7 +476,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
     if cmd == "help":
         return (
-            "\n🤖 Commands:"
+            "🤖 Commands:\n"
             "!ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, !admins, or tag me"
         ), None
 
