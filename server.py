@@ -25,7 +25,7 @@ PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-MAX_MSG_CHARS = 245
+MAX_MSG_CHARS = 250
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
 
@@ -322,7 +322,7 @@ def is_on_cooldown(text: str) -> bool:
 def ask_gemini(instruction: str, max_tokens: int = 110) -> str:
     recent_context = "\n".join(chat_history)
     prompt = (
-        f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
+        f"You are {BOT_NAME}, a witty, formal-yet-funny, playful, cute, flirty and mannered group chat bot in a Plato gaming GC. "
         f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
         f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
@@ -403,7 +403,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = " 💎 ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f" Top 10 in weekly msgs:\n{board}\n🏆 RESETS EVERY TUES(5PM IST) 🔥 Keep grinding...", None
+        return f" Top 10 in weekly msgs:\n{board}", None
 
     if cmd == "admins":
         cfg = get_config()
