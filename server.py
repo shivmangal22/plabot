@@ -55,11 +55,12 @@ members_col = db["members"] if db is not None else None
 
 DEFAULT_ADMINS = ["S_a_n_g_e_e", "Malloc", "VinlandBot"]
 
-# --- In-Memory Write Buffer ---
+# --- In-Memory Write Buffer & Scheduler Guards ---
 buffer_lock = threading.Lock()
 pending_updates: dict[str, dict] = {}
 last_flush_ts = time.time()
 last_sync_request_ts = 0.0
+last_gotd_request_ts = 0.0
 
 
 def paginate_reply(raw_text: str) -> list[str]:
@@ -156,6 +157,8 @@ def ensure_db_initialized_and_check_reset():
             "whitelist": DEFAULT_ADMINS.copy(),
             "last_reset_ts": latest_reset_boundary,
             "last_member_sync_date": "",
+            "gotd": None,
+            "last_gotd_hour_key": "",
         })
         return
 
@@ -245,6 +248,61 @@ def should_trigger_daily_member_sync() -> bool:
 
     last_sync_request_ts = time.time()
     return True
+
+
+def format_game_summary(game_cfg: dict) -> str:
+    extra_str = ""
+    if game_cfg.get("options"):
+        formatted = [
+            f"{o['section']}:{o['value']}" if o.get("section") else o["value"]
+            for o in game_cfg["options"]
+        ]
+        extra_str = f" ({', '.join(formatted)})"
+    return f"{game_cfg['game'].title()} [{game_cfg['players']}P • Live{extra_str}]"
+
+
+def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
+    """
+    At each N:00 IST (within minutes 00-04), triggers automatic creation of the
+    Game of the Day (!gotd) once per hour slot.
+    """
+    global last_gotd_request_ts
+    if config_col is None:
+        return None, None
+
+    now_ist = datetime.now(IST)
+    if now_ist.minute > 4:
+        return None, None
+
+    if (time.time() - last_gotd_request_ts) < 120:
+        return None, None
+
+    cfg = config_col.find_one({"_id": "bot_config"}) or {}
+    gotd = cfg.get("gotd")
+    if not gotd or not gotd.get("game"):
+        return None, None
+
+    hour_key = now_ist.strftime("%Y-%m-%d-%H")
+    if cfg.get("last_gotd_hour_key") == hour_key:
+        return None, None
+
+    last_gotd_request_ts = time.time()
+    config_col.update_one(
+        {"_id": "bot_config"},
+        {"$set": {"last_gotd_hour_key": hour_key}},
+        upsert=True,
+    )
+
+    action = {
+        "type": "create_game",
+        "game": gotd["game"],
+        "players": gotd["players"],
+        "mode": "Live",
+        "options": gotd.get("options", []),
+    }
+    hour_label = now_ist.strftime("%I:00 %p IST").lstrip("0")
+    msg = f" ⏰ {hour_label} Game of the Day!\n🎮 Auto-creating {format_game_summary(action)}..."
+    return msg, action
 
 
 def get_config() -> dict:
@@ -359,33 +417,30 @@ def judge_prompt(sender: str, mode_rules: str) -> str:
     return ask_gemini(f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
 
 
-def parse_cgame_args(arg: str) -> tuple[dict | None, str | None]:
+def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, str | None]:
     """
-    Parses: !cgame <game_name> <players>=4+ [Live] [OptionKey:OptionVal | OptionVal ...]
+    Parses: <game_name> <players>=4+ [Live] [OptionKey:OptionVal | OptionVal ...]
     Returns (action_payload, error_message).
     """
     if not arg or not arg.strip():
-        return None, "Usage: !cgame <game> <players>=4+ [options]\nExample: !cgame bingo 15 Blackout"
+        return None, f"Usage: \n{cmd_label} <game> <players>=4+ [specify other options clearly]\nExample: {cmd_label} bingo 15 Blackout"
 
-    # Match <game name (words/spaces/hyphens)> followed by <player count integer> and optional trailing settings
     m = re.match(r"^([a-zA-Z0-9\-\s]+?)\s+(\d+)(?:\s+(.*))?$", arg.strip())
     if not m:
-        return None, "⚠️ Provide game name & players (min 4).\nExample: !cgame ocho 8 Special cards:None"
+        return None, f"⚠️ Provide game name & players (min 4).\nExample: {cmd_label} ocho 8 Special cards:None"
 
     game_name = m.group(1).strip()
     players = int(m.group(2))
     rest = (m.group(3) or "").strip()
 
     if players < 4:
-        return None, "⚠️ Minimum 4 players required to create a game (e.g. !cgame bingo 4)."
+        return None, f"⚠️ Minimum 4 players required (e.g. {cmd_label} bingo 4)."
 
     options: list[dict] = []
     if rest:
-        # Remove turn-based or live keywords so Live is always enforced
         cleaned_rest = re.sub(r"\bturn[\s\-]?based\b", "", rest, flags=re.IGNORECASE)
         cleaned_rest = re.sub(r"\blive\b", "", cleaned_rest, flags=re.IGNORECASE).strip()
 
-        # Extract Key:Value pairs like "Special cards:None" or "Game Mode:Blackout"
         kv_pattern = re.compile(r"([a-zA-Z0-9\s\-]+?)\s*:\s*([a-zA-Z0-9\s\-\+]+?)(?=\s+[a-zA-Z0-9\s\-]+?\s*:|$)")
         last_end = 0
         for kvm in kv_pattern.finditer(cleaned_rest):
@@ -508,21 +563,55 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "kick", "targets": [target]},
         )
 
-    # --- Create Game (!cgame <game> <players>=4+ [Live] [options]) ---
+    # --- Admin-Only Manual Create Game (!cgame <game> <players>=4+ [Live] [options]) ---
     if cmd == "cgame":
-        action, err = parse_cgame_args(arg)
+        if not is_admin(sender):
+            return "Only admins can create games with !cgame.", None
+        action, err = parse_cgame_args(arg, "!cgame")
         if err:
             return err, None
-        extra_str = ""
-        if action["options"]:
-            formatted = [
-                f"{o['section']}:{o['value']}" if o["section"] else o["value"]
-                for o in action["options"]
-            ]
-            extra_str = f" ({', '.join(formatted)})"
         return (
-            f"🎮 Creating {action['game'].title()} [{action['players']}P • Live{extra_str}]...",
+            f"🎮 Creating {format_game_summary(action)}...",
             action,
+        )
+
+    # --- Game of the Day (!gotd <game> <players>=4+ [options] | !gotd | !gotd off) ---
+    if cmd == "gotd":
+        cfg = get_config()
+        if not arg:
+            gotd = cfg.get("gotd")
+            if not gotd:
+                return "📅 No Game of the Day set yet.\nAdmins: !gotd <game> <players>=4+ [options]", None
+            return f"🌟 Game of the Day (auto-runs every N:00 IST):\n{format_game_summary(gotd)}", None
+
+        if not is_admin(sender):
+            return "Only admins can set or clear the Game of the Day.", None
+
+        if arg.lower() in ("off", "clear", "none", "disable"):
+            if config_col is not None:
+                config_col.update_one({"_id": "bot_config"}, {"$set": {"gotd": None}}, upsert=True)
+            return "🛑 Game of the Day auto-scheduler disabled.", None
+
+        parsed_gotd, err = parse_cgame_args(arg, "!gotd")
+        if err:
+            return err, None
+
+        gotd_doc = {
+            "game": parsed_gotd["game"],
+            "players": parsed_gotd["players"],
+            "mode": "Live",
+            "options": parsed_gotd["options"],
+            "set_by": sender,
+        }
+        if config_col is not None:
+            config_col.update_one(
+                {"_id": "bot_config"},
+                {"$set": {"gotd": gotd_doc}},
+                upsert=True,
+            )
+        return (
+            f"🌟 Game of the Day set to {format_game_summary(gotd_doc)}!\n⏰ Auto-creates every hour at N:00 IST.",
+            None,
         )
 
     if cmd in BOT_ALIASES:
@@ -533,7 +622,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "help":
         return (
             "🤖 Commands:\n"
-            "!cgame, !ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, or tag me"
+            "!gotd, !cgame, !ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, or tag me"
         ), None
 
     if cmd == "ai":
@@ -1293,13 +1382,24 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
     buffer_activity(event.sender)
     chat_history.append(f"{event.sender}: {event.text}")
 
+    # Check scheduled tasks: hourly N:00 IST Game of the Day, and 4:00 AM IST member roster sync
+    gotd_msg, gotd_action = check_hourly_gotd_trigger()
     daily_sync_action = {"type": "sync_members"} if should_trigger_daily_member_sync() else None
+    scheduled_action = gotd_action or daily_sync_action
 
     if not event.is_trigger:
+        if gotd_msg:
+            paginated = paginate_reply(gotd_msg)
+            return {
+                "reply": paginated[0] if paginated else None,
+                "replies": paginated,
+                "action": scheduled_action,
+                "status": "gotd_scheduled",
+            }
         return {
             "reply": None,
             "replies": [],
-            "action": daily_sync_action,
+            "action": scheduled_action,
             "status": "logged",
         }
 
@@ -1307,15 +1407,20 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
         return {
             "reply": None,
             "replies": [],
-            "action": daily_sync_action,
+            "action": scheduled_action,
             "status": "cooldown",
         }
 
     raw_reply, action = process_command(event.sender, event.text)
-    final_action = action or daily_sync_action
+    final_action = action or scheduled_action
 
     if not raw_reply and not final_action:
         return {"reply": None, "replies": [], "action": None, "status": "ignored"}
+
+    if gotd_msg and raw_reply:
+        raw_reply = f"{raw_reply}\n{gotd_msg}"
+    elif gotd_msg and not raw_reply:
+        raw_reply = gotd_msg
 
     paginated = paginate_reply(raw_reply) if raw_reply else []
     if raw_reply:
