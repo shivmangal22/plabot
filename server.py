@@ -403,7 +403,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = "✨ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f" Top 10 in weekly messages:\n{board}\n🏆 Keep grinding... None
+        return f" Top 10 in weekly messages:\n{board}\n🏆 Keep grinding..." None
 
     if cmd == "admins":
         cfg = get_config()
