@@ -25,7 +25,7 @@ PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-MAX_MSG_CHARS = 250
+MAX_MSG_CHARS = 245
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
 
@@ -322,7 +322,7 @@ def is_on_cooldown(text: str) -> bool:
 def ask_gemini(instruction: str, max_tokens: int = 110) -> str:
     recent_context = "\n".join(chat_history)
     prompt = (
-        f"You are {BOT_NAME}, a witty, formal-yet-funny, playful, cute, flirty and mannered group chat bot in a Plato gaming GC. "
+        f"You are {BOT_NAME}, a witty, formal-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
         f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
         f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
@@ -357,6 +357,62 @@ def get_last_chat_message(exclude_sender: str = "") -> str | None:
 
 def judge_prompt(sender: str, mode_rules: str) -> str:
     return ask_gemini(f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
+
+
+def parse_cgame_args(arg: str) -> tuple[dict | None, str | None]:
+    """
+    Parses: !cgame <game_name> <players>=4+ [Live] [OptionKey:OptionVal | OptionVal ...]
+    Returns (action_payload, error_message).
+    """
+    if not arg or not arg.strip():
+        return None, "Usage: !cgame <game> <players>=4+ [options]\nExample: !cgame bingo 15 Blackout"
+
+    # Match <game name (words/spaces/hyphens)> followed by <player count integer> and optional trailing settings
+    m = re.match(r"^([a-zA-Z0-9\-\s]+?)\s+(\d+)(?:\s+(.*))?$", arg.strip())
+    if not m:
+        return None, "⚠️ Provide game name & players (min 4).\nExample: !cgame ocho 8 Special cards:None"
+
+    game_name = m.group(1).strip()
+    players = int(m.group(2))
+    rest = (m.group(3) or "").strip()
+
+    if players < 4:
+        return None, "⚠️ Minimum 4 players required to create a game (e.g. !cgame bingo 4)."
+
+    options: list[dict] = []
+    if rest:
+        # Remove turn-based or live keywords so Live is always enforced
+        cleaned_rest = re.sub(r"\bturn[\s\-]?based\b", "", rest, flags=re.IGNORECASE)
+        cleaned_rest = re.sub(r"\blive\b", "", cleaned_rest, flags=re.IGNORECASE).strip()
+
+        # Extract Key:Value pairs like "Special cards:None" or "Game Mode:Blackout"
+        kv_pattern = re.compile(r"([a-zA-Z0-9\s\-]+?)\s*:\s*([a-zA-Z0-9\s\-\+]+?)(?=\s+[a-zA-Z0-9\s\-]+?\s*:|$)")
+        last_end = 0
+        for kvm in kv_pattern.finditer(cleaned_rest):
+            prefix_chunk = cleaned_rest[last_end:kvm.start()].strip(" ,;")
+            if prefix_chunk:
+                for tok in re.split(r"[,;]+", prefix_chunk):
+                    if tok.strip():
+                        options.append({"section": "", "value": tok.strip()})
+            options.append({
+                "section": kvm.group(1).strip(),
+                "value": kvm.group(2).strip(),
+            })
+            last_end = kvm.end()
+
+        tail = cleaned_rest[last_end:].strip(" ,;")
+        if tail:
+            for tok in re.split(r"[,;]+", tail):
+                if tok.strip():
+                    options.append({"section": "", "value": tok.strip()})
+
+    return {
+        "type": "create_game",
+        "game": game_name,
+        "players": players,
+        "mode": "Live",
+        "options": options,
+    }, None
 
 
 def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
@@ -403,7 +459,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = " 💎 ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f" Top 10 in weekly msgs:\n{board}", None
+        return f" Top 10 in weekly msgs:\n{board}\n🏆 RESETS EVERY TUES(5PM IST) 🔥 Keep grinding...", None
 
     if cmd == "admins":
         cfg = get_config()
@@ -452,6 +508,23 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "kick", "targets": [target]},
         )
 
+    # --- Create Game (!cgame <game> <players>=4+ [Live] [options]) ---
+    if cmd == "cgame":
+        action, err = parse_cgame_args(arg)
+        if err:
+            return err, None
+        extra_str = ""
+        if action["options"]:
+            formatted = [
+                f"{o['section']}:{o['value']}" if o["section"] else o["value"]
+                for o in action["options"]
+            ]
+            extra_str = f" ({', '.join(formatted)})"
+        return (
+            f"🎮 Creating {action['game'].title()} [{action['players']}P • Live{extra_str}]...",
+            action,
+        )
+
     if cmd in BOT_ALIASES:
         if not arg:
             return ask_gemini(f"{sender} called your name in chat. Drop a flirty, witty one-liner."), None
@@ -460,7 +533,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "help":
         return (
             "🤖 Commands:\n"
-            "!ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, !admins, or tag me"
+            "!cgame, !ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, or tag me"
         ), None
 
     if cmd == "ai":
