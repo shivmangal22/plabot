@@ -20,7 +20,7 @@ ADMIN_SECRET = os.getenv("ADMIN_SECRET", "")
 MONGO_URI = os.getenv("MONGO_URI", "")
 
 BOT_NAME = "Vinland AI"
-BOT_ALIASES = ("vinlandbot")
+BOT_ALIASES = ("vinlandbot",)
 PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
@@ -322,7 +322,7 @@ def is_on_cooldown(text: str) -> bool:
 def ask_gemini(instruction: str, max_tokens: int = 110) -> str:
     recent_context = "\n".join(chat_history)
     prompt = (
-        f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, cute, and mannered savage group chat bot in a Plato gaming GC. "
+        f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
         f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
         f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
@@ -403,7 +403,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = " 💎 ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f" Top 10 in weekly messages:\n{board}\n🏆 Keep grinding...", None
+        return f" Top 10 in weekly msgs:\n{board}\n🏆 RESETS EVERY TUES(5PM IST) 🔥 Keep grinding...", None
 
     if cmd == "admins":
         cfg = get_config()
@@ -439,34 +439,17 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
         return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
-    if cmd == "kickinactive":
-        if not is_admin(sender):
-            return "Only admins can swing the ban hammer.", None
-        min_msgs = int(arg) if arg.isdigit() else 1
-        inactive = get_inactive_users(min_msgs=min_msgs)
-        if not inactive:
-            return f"Nobody to kick—everyone sent >= {min_msgs} msg(s) this week!", None
-        targets = [u for u, _, _ in inactive[:5]]
-        return (
-            f"🧹 Kicking {len(targets)} inactive:\n{', '.join(targets)}",
-            {"type": "kick", "targets": targets},
-        )
-
+    # --- Single-Target Kick Only ---
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
         raw_targets = [t.lstrip("@").strip() for t in re.split(r"\s+", arg) if t.strip()]
-        seen = set()
-        targets = []
-        for t in raw_targets:
-            if t and t.lower() not in seen:
-                seen.add(t.lower())
-                targets.append(t)
-        if not targets:
-            return "Usage: !kick @user1 @user2 ...\n💎 Tip: Kick one user at a time.", None
+        if len(raw_targets) != 1:
+            return "⚠️ Kick a single person at a time.\nUsage: !kick @username", None
+        target = raw_targets[0]
         return (
-            f"👋 Removing {len(targets)}:\n{', '.join(targets)}",
-            {"type": "kick", "targets": targets},
+            f"👋 Removing {target} from the GC...",
+            {"type": "kick", "targets": [target]},
         )
 
     if cmd in BOT_ALIASES:
@@ -596,7 +579,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 14px;
     line-height: 1.4;
   }
-  /* Subtle CRT scanlines */
   body::before {
     content: "";
     position: fixed;
@@ -782,7 +764,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .controls input { flex: 2; }
     .controls-row { flex: 1.5; }
   }
-  /* Mobile-first easy scroll table with zero scrollbars */
   .table-scroll {
     width: 100%;
     overflow-x: auto;
@@ -911,9 +892,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="controls-row">
         <select id="filterSelect" onchange="renderTable()">
           <option value="all">ALL USERS</option>
-          <option value="active">ACTIVE (&gt;=1)</option>
-          <option value="inactive">INACTIVE (0)</option>
-          <option value="protected">ADMIN / WL</option>
+          <option value="active">ACTIVE</option>
+          <option value="inactive">INACTIVE</option>
+          <option value="protected">ADMIN(WL)</option>
         </select>
         <button onclick="loadData()">[REFRESH]</button>
       </div>
