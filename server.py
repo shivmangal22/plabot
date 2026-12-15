@@ -1,1106 +1,499 @@
 import os
-import random
-import re
+import queue
+import socket
 import threading
 import time
-from collections import deque
-from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
-from pymongo import MongoClient, UpdateOne
-from google import genai
-from google.genai import types
+import xml.etree.ElementTree as ET
+from collections import Counter, deque
+import requests
+import uiautomator2 as u2
 
-app = FastAPI()
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+# 1. Your live Render URL and secret
+RAW_SERVER_URL = os.getenv("RENDER_SERVER_URL", "https://vins-bot.onrender.com/event").strip().rstrip("/")
+BASE_SERVER_URL = RAW_SERVER_URL[:-6] if RAW_SERVER_URL.endswith("/event") else RAW_SERVER_URL
+SERVER_URL = f"{BASE_SERVER_URL}/event"
+SYNC_URL = f"{BASE_SERVER_URL}/sync_members"
+BOT_SECRET = os.getenv("BOT_SECRET", "26vins12ang14")
 
-BOT_SECRET = os.getenv("BOT_SECRET", "")
-ADMIN_SECRET = os.getenv("ADMIN_SECRET", "")
-MONGO_URI = os.getenv("MONGO_URI", "")
+# 2. Exact Plato display name logged into this phone
+MY_PLATO_USERNAME = (os.getenv("MY_PLATO_USERNAME") or "VinlandBot").strip()
 
-BOT_NAME = "Vinland AI"
-BOT_ALIASES = ("vinlandbot")
+BOT_ALIASES = ("vinlandbot", "vinland ai", "vins")
 PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
-GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+DEVICE_ID = socket.gethostname()
 
-MAX_MSG_CHARS = 245
-MAX_LINE_BREAKS = 3
-MAX_PAGINATED_PARTS = 6
+d = u2.connect()
+d.settings["wait_timeout"] = 1.0
+d.settings["operation_delay"] = (0, 0)
 
-IST = timezone(timedelta(hours=5, minutes=30))
-FLUSH_INTERVAL_SEC = 60.0
+bot_sent_texts = deque(maxlen=100)
+command_queue = queue.Queue()
+ui_lock = threading.Lock()
+prev_visible_texts = []
 
-ERROR_FALLBACKS = [
-    "Hold up, recalibrating my charm circuits... try again in a few seconds.",
-    "Brain cores overheating from this chat, cooling down... give me a sec.",
-    "Patching a glitch in my matrix, ping me again in 10s.",
-    "Signal lag from Valhalla, rebooting my sass module...",
-]
-
-chat_history = deque(maxlen=20)
-recent_wyr = deque(maxlen=15)
-recently_triggered = {}
-COOLDOWN_SEC = 10.0
-
-active_host = {"device_id": None, "last_seen": 0.0}
-HOST_TIMEOUT_SEC = 12.0
-
-# --- Queue for Web Dashboard -> Phone Bridge Actions ---
-web_action_queue = deque(maxlen=25)
-
-# --- MongoDB Setup ---
-mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
-db = mongo_client["vinland_bot"] if mongo_client is not None else None
-config_col = db["config"] if db is not None else None
-members_col = db["members"] if db is not None else None
-
-DEFAULT_ADMINS = ["S_a_n_g_e_e", "Malloc", "VinlandBot"]
-
-# --- In-Memory Write Buffer ---
-buffer_lock = threading.Lock()
-pending_updates: dict[str, dict] = {}
-last_flush_ts = time.time()
-last_sync_request_ts = 0.0
+cached_ui = {
+    "chat_box_xy": (540, 1400),
+    "send_btn_xy": (1019, 1574),
+    "header_xy": (540, 140),
+}
 
 
-def paginate_reply(raw_text: str) -> list[str]:
-    if not raw_text:
-        return []
+def parse_bounds(bounds_str: str):
+    nums = bounds_str.replace("][", ",").strip("[]").split(",")
+    return tuple(map(int, nums))
 
-    prefix = f"{BOT_TAG_PREFIX} "
-    single_limit = MAX_MSG_CHARS - len(prefix)
-    multi_limit = MAX_MSG_CHARS - len(prefix) - 7
 
-    cleaned = raw_text.strip()
-    if len(cleaned) <= single_limit and cleaned.count("\n") <= MAX_LINE_BREAKS:
-        return [f"{prefix}{cleaned}"]
+def center_of(bounds_tuple):
+    x1, y1, x2, y2 = bounds_tuple
+    return ((x1 + x2) // 2, (y1 + y2) // 2)
 
-    units: list[tuple[str, bool]] = []
-    lines = cleaned.split("\n")
-    for line_idx, line in enumerate(lines):
-        line = line.strip()
-        if not line:
-            continue
-        first_in_line = line_idx > 0
-        while len(line) > multi_limit:
-            cut = line.rfind(", ", 0, multi_limit)
-            if cut != -1:
-                cut += 1
-            else:
-                cut = line.rfind(" ", 0, multi_limit)
-            if cut <= 0:
-                cut = multi_limit
-            units.append((line[:cut].strip(), first_in_line))
-            line = line[cut:].strip()
-            first_in_line = False
-        if line:
-            units.append((line, first_in_line))
 
-    chunks: list[str] = []
-    cur_text = ""
-    cur_breaks = 0
-
-    for piece, needs_nl in units:
-        if not cur_text:
-            cur_text = piece
-            cur_breaks = 0
-            continue
-
-        sep = "\n" if needs_nl else " "
-        added_breaks = 1 if needs_nl else 0
-
-        if (
-            len(cur_text) + len(sep) + len(piece) <= multi_limit
-            and (cur_breaks + added_breaks) <= MAX_LINE_BREAKS
-        ):
-            cur_text += sep + piece
-            cur_breaks += added_breaks
+def plato_alpha_key(name: str) -> tuple:
+    """Orders underscores first, then digits, then case-insensitive letters."""
+    res = []
+    for ch in name.lower():
+        if ch == "_":
+            res.append((0, ch))
+        elif ch.isdigit():
+            res.append((1, ch))
+        elif ch.isalpha():
+            res.append((2, ch))
         else:
-            chunks.append(cur_text)
-            cur_text = piece
-            cur_breaks = 0
-            if len(chunks) >= MAX_PAGINATED_PARTS:
+            res.append((3, ch))
+    return tuple(res)
+
+
+def calibrate_ui():
+    """Dynamically detects chat box, send button, and top GC header coordinates."""
+    chat_box = d(resourceId="com.plato.android:id/plato_conversation_chat_box")
+    if chat_box.exists(timeout=1.5):
+        chat_box.click()
+        time.sleep(0.35)
+
+    root = ET.fromstring(d.dump_hierarchy())
+    cb = root.find(".//node[@resource-id='com.plato.android:id/plato_conversation_chat_box']")
+    if cb is not None and cb.attrib.get("bounds"):
+        cached_ui["chat_box_xy"] = center_of(parse_bounds(cb.attrib["bounds"]))
+
+    sb = root.find(".//node[@resource-id='com.plato.android:id/plato_button_send']")
+    if sb is not None and sb.attrib.get("bounds"):
+        cached_ui["send_btn_xy"] = center_of(parse_bounds(sb.attrib["bounds"]))
+
+    w, _ = d.window_size()
+    cached_ui["header_xy"] = (w // 2, 135)
+    my_lower = MY_PLATO_USERNAME.lower()
+    for node in root.iter("node"):
+        b = node.attrib.get("bounds") or ""
+        txt = (node.attrib.get("text") or "").strip()
+        if b and txt and txt.lower() != my_lower:
+            x1, y1, x2, y2 = parse_bounds(b)
+            if 50 <= y1 <= 200 and x1 > 100 and x2 < (w - 100):
+                cached_ui["header_xy"] = center_of((x1, y1, x2, y2))
                 break
 
-    if cur_text and len(chunks) < MAX_PAGINATED_PARTS:
-        chunks.append(cur_text)
 
-    if len(chunks) == 1:
-        return [f"{prefix}{chunks[0]}"]
-
-    total = len(chunks)
-    return [f"{prefix}{chunk} ({idx}/{total})" for idx, chunk in enumerate(chunks, start=1)]
-
-
-def get_latest_tuesday_5pm_ist() -> float:
-    now_ist = datetime.now(IST)
-    days_since_tuesday = (now_ist.weekday() - 1) % 7
-    target = (now_ist - timedelta(days=days_since_tuesday)).replace(
-        hour=17, minute=0, second=0, microsecond=0
-    )
-    if now_ist < target:
-        target -= timedelta(days=7)
-    return target.timestamp()
+def recover_if_modal_open():
+    chat_box = d(resourceId="com.plato.android:id/plato_conversation_chat_box")
+    if not chat_box.exists(timeout=0.15):
+        d.press("back")
+        time.sleep(0.2)
+        if chat_box.exists(timeout=0.5):
+            d.click(*cached_ui["chat_box_xy"])
+            time.sleep(0.2)
 
 
-def ensure_db_initialized_and_check_reset():
-    if config_col is None or members_col is None:
-        return
-
-    latest_reset_boundary = get_latest_tuesday_5pm_ist()
-    cfg = config_col.find_one({"_id": "bot_config"})
-
-    if not cfg:
-        config_col.insert_one({
-            "_id": "bot_config",
-            "admins": DEFAULT_ADMINS,
-            "whitelist": DEFAULT_ADMINS.copy(),
-            "last_reset_ts": latest_reset_boundary,
-            "last_member_sync_date": "",
-        })
-        return
-
-    if cfg.get("last_reset_ts", 0) < latest_reset_boundary:
-        members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
-        config_col.update_one(
-            {"_id": "bot_config"},
-            {"$set": {"last_reset_ts": latest_reset_boundary}},
-        )
-        print("Weekly message counters reset for Tuesday 5:00 PM IST!")
-
-
-def flush_activity_buffer(force: bool = False):
-    global last_flush_ts
-    if members_col is None:
-        return
-
-    with buffer_lock:
-        if not pending_updates:
-            return
-        if not force and (time.time() - last_flush_ts) < FLUSH_INTERVAL_SEC:
-            return
-        batch = dict(pending_updates)
-        pending_updates.clear()
-        last_flush_ts = time.time()
-
-    try:
-        ensure_db_initialized_and_check_reset()
-        ops = [
-            UpdateOne(
-                {"_id": key},
-                {
-                    "$set": {"username": data["username"], "last_seen": data["last_seen"]},
-                    "$inc": {"weekly_msgs": data["count"], "total_msgs": data["count"]},
-                },
-                upsert=True,
-            )
-            for key, data in batch.items()
-        ]
-        if ops:
-            members_col.bulk_write(ops, ordered=False)
-    except Exception as e:
-        print("MongoDB bulk flush error:", e)
-        with buffer_lock:
-            for key, data in batch.items():
-                existing = pending_updates.get(key)
-                if existing:
-                    existing["count"] += data["count"]
-                    existing["last_seen"] = max(existing["last_seen"], data["last_seen"])
-                else:
-                    pending_updates[key] = data
-
-
-def buffer_activity(sender: str):
-    if not sender or sender == "Member" or members_col is None:
-        return
-    now = time.time()
-    key = sender.lower()
-
-    with buffer_lock:
-        if key in pending_updates:
-            pending_updates[key]["username"] = sender
-            pending_updates[key]["last_seen"] = now
-            pending_updates[key]["count"] += 1
-        else:
-            pending_updates[key] = {"username": sender, "last_seen": now, "count": 1}
-
-    flush_activity_buffer(force=False)
-
-
-def should_trigger_daily_member_sync() -> bool:
-    global last_sync_request_ts
-    if config_col is None:
-        return False
-
-    now_ist = datetime.now(IST)
-    if now_ist.hour != 4:
-        return False
-
-    if (time.time() - last_sync_request_ts) < 300:
-        return False
-
-    today_str = now_ist.strftime("%Y-%m-%d")
-    cfg = config_col.find_one({"_id": "bot_config"}) or {}
-    if cfg.get("last_member_sync_date") == today_str:
-        return False
-
-    last_sync_request_ts = time.time()
-    return True
-
-
-def get_config() -> dict:
-    if config_col is None:
-        return {"admins": DEFAULT_ADMINS, "whitelist": DEFAULT_ADMINS}
-    ensure_db_initialized_and_check_reset()
-    return config_col.find_one({"_id": "bot_config"}) or {
-        "admins": DEFAULT_ADMINS,
-        "whitelist": DEFAULT_ADMINS,
-    }
-
-
-def is_admin(username: str) -> bool:
-    cfg = get_config()
-    return any(a.lower() == username.lower() for a in cfg.get("admins", []))
-
-
-def get_inactive_users(min_msgs: int = 1) -> list[tuple[str, int, float]]:
-    if members_col is None:
-        return []
-    flush_activity_buffer(force=True)
-    cfg = get_config()
-    protected = {u.lower() for u in cfg.get("admins", [])} | {
-        u.lower() for u in cfg.get("whitelist", [])
-    }
-
-    now = time.time()
-    inactive = []
-    for doc in members_col.find({"weekly_msgs": {"$lt": min_msgs}}):
-        uname = doc.get("username", doc["_id"])
-        if uname.lower() in protected:
-            continue
-        last_seen = doc.get("last_seen", 0)
-        days_ago = round((now - last_seen) / 86400, 1) if last_seen else 999.0
-        inactive.append((uname, doc.get("weekly_msgs", 0), days_ago))
-
-    inactive.sort(key=lambda x: (x[1], -x[2]))
-    return inactive
-
-
-class ChatEvent(BaseModel):
-    device_id: str
-    sender: str
-    text: str
-    is_trigger: bool = False
-
-
-class MemberSyncPayload(BaseModel):
-    device_id: str
-    members: list[str]
-
-
-class AdminOpPayload(BaseModel):
-    op: str
-    targets: list[str] = []
-    target: str = ""
-
-
-def verify_admin_token(x_admin_secret: str):
-    valid_secrets = {s for s in (ADMIN_SECRET, BOT_SECRET) if s}
-    if valid_secrets and x_admin_secret not in valid_secrets:
-        raise HTTPException(status_code=401, detail="Invalid admin passcode")
-
-
-def is_on_cooldown(text: str) -> bool:
-    now = time.time()
-    for k in [k for k, ts in recently_triggered.items() if now - ts > COOLDOWN_SEC]:
-        del recently_triggered[k]
-    key = text.lower().strip()
-    if key in recently_triggered:
-        return True
-    recently_triggered[key] = now
+def ensure_on_chat_screen() -> bool:
+    for _ in range(3):
+        if d(resourceId="com.plato.android:id/plato_conversation_chat_box").exists(timeout=0.3):
+            return True
+        d.press("back")
+        time.sleep(0.35)
     return False
 
 
-def ask_gemini(instruction: str, max_tokens: int = 110) -> str:
-    recent_context = "\n".join(chat_history)
-    prompt = (
-        f"You are {BOT_NAME}, a witty, flirty-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
-        f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
-        f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
-        f"Recent group chat context:\n{recent_context}\n\n"
-        f"Task: {instruction}"
-    )
-    for model_name in GEMINI_MODELS:
+def open_group_details() -> bool:
+    if d(text="Group Details").exists(timeout=0.2):
+        return True
+    d.click(*cached_ui["header_xy"])
+    return d(text="Group Details").wait(timeout=2.5)
+
+
+def kick_single_member(target_username: str) -> bool:
+    target_clean = (target_username or "").lstrip("@").strip()
+    if not target_clean or target_clean.lower() == MY_PLATO_USERNAME.lower():
+        return False
+
+    target_key = plato_alpha_key(target_clean)
+    w, h = d.window_size()
+    last_xml = ""
+    stale_scrolls = 0
+    seen_regular_section = False
+
+    for _ in range(45):
+        xml = d.dump_hierarchy()
+        root = ET.fromstring(xml)
+        nodes = list(root.iter("node"))
+        passed_target_alphabetically = False
+
+        for i, node in enumerate(nodes):
+            txt = (node.attrib.get("text") or "").strip()
+            bounds_str = node.attrib.get("bounds") or ""
+            if not txt or not bounds_str:
+                continue
+
+            if txt.lower() == target_clean.lower():
+                x1, y1, x2, y2 = parse_bounds(bounds_str)
+                if 200 <= y1 <= (h - 140):
+                    d.click((x1 + x2) // 2, (y1 + y2) // 2)
+                    time.sleep(0.45)
+
+                    remove_btn = d(textMatches="(?i)^remove from group$")
+                    if remove_btn.exists(timeout=1.2):
+                        remove_btn.click()
+                        time.sleep(0.35)
+
+                        confirm_btn = d(textMatches="(?i)^(remove|yes|confirm|ok)$")
+                        if confirm_btn.exists(timeout=0.8):
+                            confirm_btn.click()
+                            time.sleep(0.35)
+
+                        print(f" -> Successfully kicked: {target_clean}")
+                        return True
+                    else:
+                        d.press("back")
+                        time.sleep(0.3)
+                        return False
+
+            if txt.startswith("Last active "):
+                for back in range(1, 5):
+                    if i - back >= 0:
+                        candidate = (nodes[i - back].attrib.get("text") or "").strip()
+                        if (
+                            candidate
+                            and not candidate.startswith("Last active ")
+                            and not candidate.startswith("MEMBERS")
+                            and candidate != "Group Details"
+                        ):
+                            cand_key = plato_alpha_key(candidate)
+                            if candidate[0] == "_" or candidate[0].isdigit():
+                                seen_regular_section = True
+                            if seen_regular_section and cand_key > target_key:
+                                passed_target_alphabetically = True
+                            break
+
+        if passed_target_alphabetically:
+            print(f" -> Passed alphabetical spot for {target_clean}; stopping early.")
+            break
+
+        if xml == last_xml:
+            stale_scrolls += 1
+            if stale_scrolls >= 2:
+                break
+        else:
+            stale_scrolls = 0
+        last_xml = xml
+
+        d.swipe(w // 2, int(h * 0.78), w // 2, int(h * 0.28), duration=0.25)
+        time.sleep(0.3)
+
+    print(f" -> Could not find or remove: {target_clean}")
+    return False
+
+
+def execute_kick_action(targets: list[str]):
+    if not targets:
+        return
+    sorted_targets = sorted(targets, key=plato_alpha_key)
+    with ui_lock:
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(max_output_tokens=max_tokens),
-            )
-            if resp.text:
-                return resp.text.strip()
+            if not open_group_details():
+                print(" -> Failed to open Group Details screen.")
+                return
+
+            for user in sorted_targets:
+                kick_single_member(user)
         except Exception as e:
-            print(f"Model {model_name} failed ({e}), trying fallback...")
-            time.sleep(0.2)
-    return random.choice(ERROR_FALLBACKS)
+            print("Kick action error:", e)
+        finally:
+            ensure_on_chat_screen()
 
 
-def get_last_chat_message(exclude_sender: str = "") -> str | None:
-    for entry in reversed(chat_history):
-        if entry.startswith(f"{BOT_NAME}:"):
-            continue
-        if ":" in entry:
-            msg_sender, msg_text = entry.split(":", 1)
-            msg_text = msg_text.strip()
-            if not msg_text.startswith(PREFIX) and msg_sender.strip() != exclude_sender:
-                return f"{msg_sender.strip()} said: '{msg_text}'"
-    return None
+def execute_member_sync_action():
+    """Scans all usernames in Group Details and sends them to Render /sync_members."""
+    found_members = set()
+    with ui_lock:
+        try:
+            if not open_group_details():
+                print(" -> Failed to open Group Details for sync.")
+                return
 
+            w, h = d.window_size()
+            last_xml = ""
+            stale_scrolls = 0
 
-def judge_prompt(sender: str, mode_rules: str) -> str:
-    return ask_gemini(f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
+            for _ in range(50):
+                xml = d.dump_hierarchy()
+                root = ET.fromstring(xml)
 
+                nodes = list(root.iter("node"))
+                for i, node in enumerate(nodes):
+                    txt = (node.attrib.get("text") or "").strip()
+                    if txt.startswith("Last active "):
+                        for back in range(1, 5):
+                            if i - back >= 0:
+                                candidate = (nodes[i - back].attrib.get("text") or "").strip()
+                                if (
+                                    candidate
+                                    and not candidate.startswith("Last active ")
+                                    and not candidate.startswith("MEMBERS")
+                                    and candidate != "Group Details"
+                                ):
+                                    found_members.add(candidate)
+                                    break
 
-def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
-    lower = text.lower()
+                if xml == last_xml:
+                    stale_scrolls += 1
+                    if stale_scrolls >= 2:
+                        break
+                else:
+                    stale_scrolls = 0
+                last_xml = xml
 
-    if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
-        return ask_gemini(f"Reply directly to {sender} who tagged you in chat: '{text}'"), None
+                d.swipe(w // 2, int(h * 0.80), w // 2, int(h * 0.25), duration=0.25)
+                time.sleep(0.28)
+        except Exception as e:
+            print("Member sync scan error:", e)
+        finally:
+            ensure_on_chat_screen()
 
-    if not text.startswith(PREFIX):
-        return None, None
-
-    body = text[len(PREFIX):].strip()
-    parts = body.split(" ", 1)
-    cmd = parts[0].lower()
-    arg = parts[1].strip() if len(parts) > 1 else ""
-
-    if cmd == "auth":
-        if not arg or config_col is None or not ADMIN_SECRET:
-            return None, None
-        sub = arg.split()
-        if sub[0] != ADMIN_SECRET:
-            return None, None
-        target_user = sub[1].lstrip("@") if len(sub) > 1 else sender
-        if not is_admin(target_user):
-            config_col.update_one(
-                {"_id": "bot_config"},
-                {"$addToSet": {"admins": target_user, "whitelist": target_user}},
-                upsert=True,
+    if found_members:
+        try:
+            resp = requests.post(
+                SYNC_URL,
+                json={"device_id": DEVICE_ID, "members": sorted(found_members)},
+                headers={"X-Bot-Secret": BOT_SECRET},
+                timeout=30,
             )
-        return f"🔐 {target_user} verified as Bot Admin.", None
-
-    if cmd in ("stats", "top"):
-        if members_col is None:
-            return "MongoDB not connected yet.", None
-        flush_activity_buffer(force=True)
-        if arg:
-            target = arg.lstrip("@").strip()
-            doc = members_col.find_one({"_id": target.lower()})
-            if not doc:
-                return f"No record for {target} yet.", None
-            return f"\n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
-
-        top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
-        if not top_docs:
-            return "No weekly messages tracked yet!", None
-        board = ", ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f"🏆 Weekly messages Top 10:\n{board}", None
-
-    if cmd == "admins":
-        cfg = get_config()
-        return f"👑 Admins:\n{', '.join(cfg.get('admins', []))}", None
-
-    if cmd == "syncmembers":
-        if not is_admin(sender):
-            return "Only admins can trigger a full GC member sync.", None
-        return "🔄 Scanning Group Details to sync new members into List...", {"type": "sync_members"}
-
-    if cmd == "whitelist":
-        if not is_admin(sender):
-            return "Admins only for whitelist changes.", None
-        cfg = get_config()
-        if not arg:
-            return f"🛡️ Whitelisted:\n{', '.join(cfg.get('whitelist', []))}", None
-        target = arg.lstrip("@").strip()
-        existing = next((u for u in cfg.get("whitelist", []) if u.lower() == target.lower()), None)
-        if existing:
-            config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": existing}})
-            return f"Removed {existing} from whitelist.", None
-        config_col.update_one({"_id": "bot_config"}, {"$addToSet": {"whitelist": target}})
-        return f"🛡️ Protected {target} from inactive kicks.", None
-
-    if cmd == "inactive":
-        if not is_admin(sender):
-            return "Only admins can run the weekly inactivity audit.", None
-        min_msgs = int(arg) if arg.isdigit() else 1
-        inactive = get_inactive_users(min_msgs=min_msgs)
-        if not inactive:
-            return f"✨ Everyone has >= {min_msgs} msg(s) since Tue 5PM!", None
-        entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
-        suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"💤 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
-
-    if cmd == "kickinactive":
-        if not is_admin(sender):
-            return "Only admins can swing the ban hammer.", None
-        min_msgs = int(arg) if arg.isdigit() else 1
-        inactive = get_inactive_users(min_msgs=min_msgs)
-        if not inactive:
-            return f"Nobody to kick—everyone sent >= {min_msgs} msg(s) this week!", None
-        targets = [u for u, _, _ in inactive[:5]]
-        return (
-            f"🧹 Kicking {len(targets)} inactive:\n{', '.join(targets)}",
-            {"type": "kick", "targets": targets},
-        )
-
-    if cmd == "kick":
-        if not is_admin(sender):
-            return "Only admins can kick members.", None
-        raw_targets = [t.lstrip("@").strip() for t in re.split(r"\s+", arg) if t.strip()]
-        seen = set()
-        targets = []
-        for t in raw_targets:
-            if t and t.lower() not in seen:
-                seen.add(t.lower())
-                targets.append(t)
-        if not targets:
-            return "Usage: !kick @user1 @user2 ...", None
-        return (
-            f"👋 Removing {len(targets)}:\n{', '.join(targets)}",
-            {"type": "kick", "targets": targets},
-        )
-
-    if cmd in BOT_ALIASES:
-        if not arg:
-            return ask_gemini(f"{sender} called your name in chat. Drop a flirty, witty one-liner."), None
-        return ask_gemini(f"{sender} says to you: '{arg}'"), None
-
-    if cmd == "help":
-        return (
-            "Commands:\n"
-            "!ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, !admins, or tag me"
-        ), None
-
-    if cmd == "ai":
-        if not arg:
-            return "Drop a prompt after !ai (e.g. !ai give me a smooth comeback)", None
-        return ask_gemini(f"{sender} asks: '{arg}'"), None
-
-    if cmd == "roast":
-        target = arg.lstrip("@") if arg else sender
-        return ask_gemini(f"Give a funny, teasing, lighthearted roast of '{target}' using the recent chat vibe."), None
-
-    if cmd == "ship":
-        names = [n.lstrip("@") for n in re.split(r"\s+", arg) if n]
-        if len(names) < 2:
-            return "Usage: !ship @user1 @user2", None
-        a, b = names[0], names[1]
-        pair_key = "".join(sorted([a.lower(), b.lower()]))
-        score = sum(ord(c) * (i + 1) for i, c in enumerate(pair_key)) % 101
-        vibe = "Soulmates 💍" if score > 80 else "Chaotic duo 🔥" if score > 45 else "Pure disaster 💀"
-        return f"💘💘💘\n{a} x {b} = {score}%\n({vibe})", None
-
-    if cmd == "wyr":
-        avoid_list = "; ".join(recent_wyr) if recent_wyr else "none yet"
-        theme = f"Topic: '{arg}'." if arg else "Topic: spicy gaming dilemmas, flirting/dating, or chaotic everyday choices."
-        question = ask_gemini(
-            f"Create ONE original, hilarious 'Would You Rather' question for a group chat. {theme} "
-            f"Format strictly as: 'Would you rather [Option A] OR [Option B]?' in 1-2 short sentences. "
-            f"Avoid repeating: {avoid_list}"
-        )
-        recent_wyr.append(question)
-        return f"🤔 {question}", None
-
-    if cmd == "cap":
-        target_claim = f"Claim: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
-        if not target_claim:
-            return "Usage: !cap [claim] (or send it right after someone makes a bold claim!)", None
-        return judge_prompt(
-            sender,
-            f"Judge this statement: {target_claim}. Start with either '🧢 CAP —' or '✅ FACT —' followed by a witty, sarcastic 1-sentence reason."
-        ), None
-
-    if cmd == "sop":
-        if not arg:
-            return "Usage: !sop [character / celebrity / food / weird habit]", None
-        return judge_prompt(
-            sender,
-            f"Play Smash or Pass on: '{arg}'. Start with either '🔥 SMASH —' or '💀 PASS —' followed by a flirty or hilarious 1-sentence reason."
-        ), None
-
-    if cmd == "rizzcheck":
-        line = f"Pickup line: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
-        if not line:
-            return "Usage: !rizzcheck [pickup line]", None
-        return judge_prompt(
-            sender,
-            f"Rate this rizz: {line}. Start with a score like '💘 W RIZZ (9/10) —' or '📉 L RIZZ (1/10) —' followed by a cheeky, funny critique."
-        ), None
-
-    if cmd == "tier":
-        if not arg:
-            return "Usage: !tier item1, item2, item3 (separate with commas or spaces)", None
-        items = [i.strip() for i in re.split(r"[,|\n]+", arg) if i.strip()]
-        if len(items) < 2:
-            items = [i.strip() for i in arg.split() if i.strip()]
-        if len(items) < 2:
-            return "Give at least 2 things to rank! (e.g. !tier Ocho, Pool, Ludo)", None
-        joined = ", ".join(items[:8])
-        return judge_prompt(
-            sender,
-            f"Rank these items into S-Tier, Mid, and Trash-Tier in 2 punchy lines with funny micro-reasons: {joined}."
-        ), None
-
-    return None, None
-
-
-# ==============================================================================
-# WEB UI & ADMIN CONTROL PANEL ENDPOINTS
-# ==============================================================================
-
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Vinland AI • Admin Console</title>
-<style>
-  :root {
-    --bg: #0b0e14; --card: #131822; --card2: #1a2130; --border: #252e42;
-    --text: #e6edf7; --muted: #8b98b3; --accent: #6366f1; --accent-h: #4f46e5;
-    --green: #10b981; --red: #ef4444; --amber: #f59e0b;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  body { background: var(--bg); color: var(--text); padding: 16px; max-width: 1120px; margin: 0 auto; line-height: 1.45; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
-  .dot.offline { background: var(--red); box-shadow: 0 0 10px var(--red); }
-  h1 { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; }
-  .badge { font-size: 0.75rem; padding: 3px 9px; border-radius: 999px; background: var(--card2); border: 1px solid var(--border); color: var(--muted); }
-  .auth-bar { display: flex; gap: 8px; align-items: center; }
-  input, select { background: var(--card2); border: 1px solid var(--border); color: var(--text); padding: 8px 11px; border-radius: 8px; font-size: 0.88rem; outline: none; }
-  input:focus { border-color: var(--accent); }
-  button { background: var(--accent); color: #fff; border: none; padding: 8px 13px; border-radius: 8px; font-size: 0.85rem; font-weight: 600; cursor: pointer; transition: 0.15s; white-space: nowrap; }
-  button:hover { background: var(--accent-h); }
-  button.sec { background: var(--card2); border: 1px solid var(--border); color: var(--text); }
-  button.sec:hover { border-color: var(--accent); }
-  button.danger { background: rgba(239,68,68,0.16); border: 1px solid rgba(239,68,68,0.45); color: #fca5a5; }
-  button.danger:hover { background: var(--red); color: #fff; }
-  button.warn { background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.45); color: #fcd34d; }
-  button.warn:hover { background: var(--amber); color: #111; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 18px; }
-  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
-  .stat .label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .stat .val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
-  .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 18px; }
-  @media (max-width: 780px) { .panels { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-  .card h2 { font-size: 0.98rem; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
-  .row-form { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
-  .row-form input { flex: 1; min-width: 150px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
-  .chip { display: inline-flex; align-items: center; gap: 6px; background: var(--card2); border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; }
-  .chip span.x { color: var(--red); cursor: pointer; font-weight: bold; }
-  .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
-  .table-wrap { overflow-x: auto; max-height: 460px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
-  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
-  th { background: var(--card2); color: var(--muted); font-weight: 600; position: sticky; top: 0; z-index: 1; }
-  tr:hover td { background: rgba(255,255,255,0.02); }
-  .tag { font-size: 0.72rem; padding: 2px 7px; border-radius: 6px; font-weight: 600; }
-  .tag.admin { background: rgba(99,102,241,0.2); color: #a5b4fc; }
-  .tag.wl { background: rgba(16,185,129,0.2); color: #6ee7b7; }
-  .tag.zero { background: rgba(239,68,68,0.18); color: #fca5a5; }
-  .chat-box { max-height: 210px; overflow-y: auto; font-size: 0.82rem; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
-  .chat-line { color: var(--muted); }
-  .chat-line b { color: var(--text); }
-  #toast { position: fixed; bottom: 18px; right: 18px; background: #1e293b; border: 1px solid var(--accent); color: #fff; padding: 10px 16px; border-radius: 10px; font-size: 0.86rem; box-shadow: 0 10px 25px rgba(0,0,0,0.45); display: none; z-index: 99; }
-</style>
-</head>
-<body>
-  <header>
-    <div class="brand">
-      <div id="statusDot" class="dot"></div>
-      <h1>Vinland AI Console</h1>
-      <span id="hostBadge" class="badge">Connecting...</span>
-    </div>
-    <div class="auth-bar">
-      <input type="password" id="secretInput" placeholder="Admin / Bot Secret">
-      <button onclick="saveSecret()">Unlock</button>
-    </div>
-  </header>
-
-  <div class="grid">
-    <div class="stat"><div class="label">Tracked Members</div><div class="val" id="sMembers">-</div></div>
-    <div class="stat"><div class="label">Active This Week</div><div class="val" id="sActive">-</div></div>
-    <div class="stat"><div class="label">Zero-Msg Lurkers</div><div class="val" id="sZero">-</div></div>
-    <div class="stat"><div class="label">RAM Buffer / Queue</div><div class="val" id="sBuf">-</div></div>
-  </div>
-
-  <div class="panels">
-    <div class="card">
-      <h2>Quick Admin Actions</h2>
-      <div class="row-form">
-        <input type="text" id="kickInput" placeholder="Kick user(s): @user1 @user2">
-        <button class="danger" onclick="queueKickFromInput()">Queue Kick</button>
-      </div>
-      <div class="row-form">
-        <button class="sec" onclick="runOp('sync_members')">🔄 Sync GC Roster</button>
-        <button class="sec" onclick="runOp('flush')">💾 Flush RAM Buffer</button>
-        <button class="warn" onclick="confirmWeeklyReset()">♻️ Reset Weekly Counts</button>
-      </div>
-      <div style="margin-top:12px;">
-        <div class="label" style="font-size:0.75rem;color:var(--muted);margin-bottom:6px;">Recent Live GC Feed</div>
-        <div class="chat-box" id="chatFeed">Loading chat feed...</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Admins & Whitelist</h2>
-      <div class="row-form">
-        <input type="text" id="roleInput" placeholder="Username (e.g. Malloc)">
-        <button onclick="modifyRole('add_admin')">+ Admin</button>
-        <button class="sec" onclick="modifyRole('add_whitelist')">+ Whitelist</button>
-      </div>
-      <div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">Bot Admins</div>
-      <div class="chips" id="adminChips"></div>
-      <div style="font-size:0.78rem;color:var(--muted);margin-top:12px;">Whitelisted (Kick-Protected)</div>
-      <div class="chips" id="wlChips"></div>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="toolbar">
-      <h2>Member Activity Leaderboard (Resets Tue 5:00 PM IST)</h2>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <input type="text" id="searchBox" placeholder="Search username..." oninput="renderTable()">
-        <select id="filterSelect" onchange="renderTable()">
-          <option value="all">All Members</option>
-          <option value="active">Active (&ge;1 msg)</option>
-          <option value="inactive">Inactive (0 msgs)</option>
-          <option value="protected">Admins & Whitelist</option>
-        </select>
-        <button class="sec" onclick="loadData()">Refresh</button>
-      </div>
-    </div>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Username</th>
-            <th>Role</th>
-            <th>Weekly Msgs</th>
-            <th>All-Time</th>
-            <th>Last Seen</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody id="memberRows"></tbody>
-      </table>
-    </div>
-  </div>
-
-  <div id="toast"></div>
-
-<script>
-  let stateData = { members: [], admins: [], whitelist: [], chat: [] };
-  document.getElementById('secretInput').value = localStorage.getItem('vins_secret') || '';
-
-  function toast(msg) {
-    const el = document.getElementById('toast');
-    el.textContent = msg;
-    el.style.display = 'block';
-    clearTimeout(window._tt);
-    window._tt = setTimeout(() => el.style.display = 'none', 3200);
-  }
-
-  function saveSecret() {
-    localStorage.setItem('vins_secret', document.getElementById('secretInput').value.trim());
-    toast('Passcode saved!');
-    loadData();
-  }
-
-  function getHeaders() {
-    return {
-      'Content-Type': 'application/json',
-      'X-Admin-Secret': localStorage.getItem('vins_secret') || ''
-    };
-  }
-
-  function timeAgo(ts) {
-    if (!ts) return 'Never seen';
-    const diff = Math.floor(Date.now() / 1000 - ts);
-    if (diff < 60) return diff + 's ago';
-    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
-    if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
-    return Math.floor(diff / 86400) + 'd ago';
-  }
-
-  async function loadData() {
-    try {
-      const res = await fetch('/api/dashboard');
-      const data = await res.json();
-      stateData = data;
-
-      document.getElementById('sMembers').textContent = data.members.length;
-      document.getElementById('sActive').textContent = data.members.filter(m => m.weekly_msgs > 0).length;
-      document.getElementById('sZero').textContent = data.members.filter(m => m.weekly_msgs === 0).length;
-      document.getElementById('sBuf').textContent = `${data.buffered_updates} / ${data.queued_actions}`;
-
-      const dot = document.getElementById('statusDot');
-      const hb = document.getElementById('hostBadge');
-      if (data.host_online) {
-        dot.classList.remove('offline');
-        hb.textContent = `Phone Live: ${data.active_host}`;
-      } else {
-        dot.classList.add('offline');
-        hb.textContent = data.active_host ? `Host Idle (${data.active_host})` : 'No Phone Connected';
-      }
-
-      renderChips();
-      renderChat();
-      renderTable();
-    } catch (e) {
-      toast('Failed to load dashboard data');
-    }
-  }
-
-  function renderChips() {
-    const aWrap = document.getElementById('adminChips');
-    aWrap.innerHTML = stateData.admins.map(u =>
-      `<div class="chip">👑 ${u} <span class="x" onclick="runOp('remove_admin', '${u}')">&times;</span></div>`
-    ).join('');
-
-    const wWrap = document.getElementById('wlChips');
-    wWrap.innerHTML = stateData.whitelist.map(u =>
-      `<div class="chip">🛡️ ${u} <span class="x" onclick="runOp('remove_whitelist', '${u}')">&times;</span></div>`
-    ).join('');
-  }
-
-  function renderChat() {
-    const box = document.getElementById('chatFeed');
-    if (!stateData.chat.length) {
-      box.innerHTML = '<div class="chat-line">No recent chat messages buffered.</div>';
-      return;
-    }
-    box.innerHTML = stateData.chat.slice().reverse().map(line => {
-      const idx = line.indexOf(':');
-      if (idx === -1) return `<div class="chat-line">${line}</div>`;
-      return `<div class="chat-line"><b>${line.slice(0, idx)}:</b> ${line.slice(idx + 1)}</div>`;
-    }).join('');
-  }
-
-  function renderTable() {
-    const q = document.getElementById('searchBox').value.toLowerCase().trim();
-    const filter = document.getElementById('filterSelect').value;
-    const adminsSet = new Set(stateData.admins.map(x => x.toLowerCase()));
-    const wlSet = new Set(stateData.whitelist.map(x => x.toLowerCase()));
-
-    const filtered = stateData.members.filter(m => {
-      const low = m.username.toLowerCase();
-      if (q && !low.includes(q)) return false;
-      if (filter === 'active' && m.weekly_msgs <= 0) return false;
-      if (filter === 'inactive' && m.weekly_msgs > 0) return false;
-      if (filter === 'protected' && !adminsSet.has(low) && !wlSet.has(low)) return false;
-      return true;
-    });
-
-    const tbody = document.getElementById('memberRows');
-    tbody.innerHTML = filtered.map((m, i) => {
-      const low = m.username.toLowerCase();
-      const isAdm = adminsSet.has(low);
-      const isWl = wlSet.has(low);
-      let roleBadge = '<span class="badge">Member</span>';
-      if (isAdm) roleBadge = '<span class="tag admin">Admin</span>';
-      else if (isWl) roleBadge = '<span class="tag wl">Whitelisted</span>';
-      else if (m.weekly_msgs === 0) roleBadge = '<span class="tag zero">Inactive</span>';
-
-      const wlBtn = isWl
-        ? `<button class="sec" onclick="runOp('remove_whitelist', '${m.username}')">Unprotect</button>`
-        : `<button class="sec" onclick="runOp('add_whitelist', '${m.username}')">Protect</button>`;
-      const kickBtn = (isAdm || isWl)
-        ? ''
-        : `<button class="danger" onclick="queueSingleKick('${m.username}')">Kick</button>`;
-
-      return `<tr>
-        <td>${i + 1}</td>
-        <td><b>${m.username}</b></td>
-        <td>${roleBadge}</td>
-        <td><b>${m.weekly_msgs}</b></td>
-        <td>${m.total_msgs}</td>
-        <td>${timeAgo(m.last_seen)}</td>
-        <td style="display:flex;gap:6px;">${wlBtn}${kickBtn}</td>
-      </tr>`;
-    }).join('');
-  }
-
-  async function runOp(op, target = '', targets = []) {
-    try {
-      const res = await fetch('/api/admin/op', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ op, target, targets })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        toast('Error: ' + (data.detail || 'Unauthorized'));
-        return;
-      }
-      toast(data.message || 'Done!');
-      loadData();
-    } catch (e) {
-      toast('Request failed');
-    }
-  }
-
-  function modifyRole(op) {
-    const inp = document.getElementById('roleInput');
-    const val = inp.value.replace(/^@/, '').trim();
-    if (!val) return toast('Enter a username first');
-    inp.value = '';
-    runOp(op, val);
-  }
-
-  function queueKickFromInput() {
-    const inp = document.getElementById('kickInput');
-    const users = inp.value.split(/\\s+/).map(u => u.replace(/^@/, '').trim()).filter(Boolean);
-    if (!users.length) return toast('Enter at least one username');
-    if (!confirm(`Queue kick for: ${users.join(', ')}?`)) return;
-    inp.value = '';
-    runOp('kick', '', users);
-  }
-
-  function queueSingleKick(username) {
-    if (!confirm(`Queue kick for ${username} on the phone bridge?`)) return;
-    runOp('kick', '', [username]);
-  }
-
-  function confirmWeeklyReset() {
-    if (!confirm('Reset ALL weekly message counters to 0 right now?')) return;
-    runOp('reset_weekly');
-  }
-
-  loadData();
-  setInterval(loadData, 15000);
-</script>
-</body>
-</html>
-"""
-
-
-@app.get("/", response_class=HTMLResponse)
-def dashboard_ui():
-    return DASHBOARD_HTML
-
-
-@app.get("/health")
-def health():
-    tracked = members_col.count_documents({}) if members_col is not None else 0
-    return {
-        "status": "online",
-        "bot": BOT_NAME,
-        "mongo_connected": members_col is not None,
-        "tracked_members": tracked,
-        "buffered_users": len(pending_updates),
-    }
-
-
-@app.get("/api/dashboard")
-def api_dashboard():
-    cfg = get_config()
-    members = []
-    if members_col is not None:
-        docs = list(members_col.find({}, {"_id": 0}).sort([("weekly_msgs", -1), ("username", 1)]))
-        members = docs
-
-    now = time.time()
-    host_online = bool(active_host["device_id"] and (now - active_host["last_seen"]) <= HOST_TIMEOUT_SEC)
-
-    return {
-        "bot": BOT_NAME,
-        "active_host": active_host["device_id"],
-        "host_online": host_online,
-        "admins": cfg.get("admins", []),
-        "whitelist": cfg.get("whitelist", []),
-        "members": members,
-        "chat": list(chat_history),
-        "buffered_updates": len(pending_updates),
-        "queued_actions": len(web_action_queue),
-    }
-
-
-@app.post("/api/admin/op")
-def api_admin_op(payload: AdminOpPayload, x_admin_secret: str = Header(default="")):
-    verify_admin_token(x_admin_secret)
-    if config_col is None or members_col is None:
-        raise HTTPException(status_code=503, detail="MongoDB not connected")
-
-    ensure_db_initialized_and_check_reset()
-    op = payload.op
-    target = payload.target.lstrip("@").strip()
-
-    if op == "kick":
-        clean_targets = [t.lstrip("@").strip() for t in payload.targets if t.strip()]
-        if not clean_targets:
-            raise HTTPException(status_code=400, detail="No targets provided")
-        web_action_queue.append({"type": "kick", "targets": clean_targets})
-        return {"status": "ok", "message": f"Queued kick for {', '.join(clean_targets)} (runs on next phone ping)"}
-
-    if op == "sync_members":
-        web_action_queue.append({"type": "sync_members"})
-        return {"status": "ok", "message": "Queued GC roster sync on phone bridge!"}
-
-    if op == "flush":
-        flush_activity_buffer(force=True)
-        return {"status": "ok", "message": "Flushed RAM buffer to MongoDB!"}
-
-    if op == "reset_weekly":
-        members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
-        config_col.update_one({"_id": "bot_config"}, {"$set": {"last_reset_ts": time.time()}})
-        return {"status": "ok", "message": "All weekly message counters reset to 0!"}
-
-    if op == "add_admin" and target:
-        config_col.update_one(
-            {"_id": "bot_config"},
-            {"$addToSet": {"admins": target, "whitelist": target}},
-            upsert=True,
-        )
-        return {"status": "ok", "message": f"Added {target} as Admin & Whitelisted"}
-
-    if op == "remove_admin" and target:
-        config_col.update_one({"_id": "bot_config"}, {"$pull": {"admins": target}})
-        return {"status": "ok", "message": f"Removed {target} from Admins"}
-
-    if op == "add_whitelist" and target:
-        config_col.update_one({"_id": "bot_config"}, {"$addToSet": {"whitelist": target}}, upsert=True)
-        return {"status": "ok", "message": f"Protected {target} in Whitelist"}
-
-    if op == "remove_whitelist" and target:
-        config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": target}})
-        return {"status": "ok", "message": f"Removed {target} from Whitelist"}
-
-    raise HTTPException(status_code=400, detail="Unknown operation")
-
-
-@app.get("/event")
-def event_status():
-    tracked = members_col.count_documents({}) if members_col is not None else 0
-    return {
-        "endpoint": "/event",
-        "method_for_bot": "POST",
-        "status": "ready",
-        "bot": BOT_NAME,
-        "active_host": active_host["device_id"],
-        "mongo_connected": members_col is not None,
-        "tracked_members": tracked,
-        "buffered_updates": len(pending_updates),
-    }
-
-
-@app.post("/sync_members")
-def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default="")):
-    if BOT_SECRET and x_bot_secret != BOT_SECRET:
-        raise HTTPException(status_code=401, detail="Invalid secret")
-    if members_col is None or config_col is None:
-        return {"status": "no_db"}
-
-    ensure_db_initialized_and_check_reset()
-    ops = []
-    for raw_name in payload.members:
-        name = raw_name.strip()
-        if not name or name == "Member":
-            continue
-        ops.append(
-            UpdateOne(
-                {"_id": name.lower()},
-                {
-                    "$setOnInsert": {
-                        "username": name,
-                        "weekly_msgs": 0,
-                        "total_msgs": 0,
-                        "last_seen": 0.0,
-                    }
-                },
-                upsert=True,
-            )
-        )
-
-    inserted = 0
-    if ops:
-        res = members_col.bulk_write(ops, ordered=False)
-        inserted = res.upserted_count
-
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    config_col.update_one(
-        {"_id": "bot_config"},
-        {"$set": {"last_member_sync_date": today_str}},
-        upsert=True,
-    )
-    print(f"Member sync complete: {len(ops)} scanned, {inserted} new added.")
-    return {"status": "ok", "scanned": len(ops), "added": inserted}
-
-
-@app.post("/event")
-def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
-    if BOT_SECRET and x_bot_secret != BOT_SECRET:
-        raise HTTPException(status_code=401, detail="Invalid secret")
-
-    now = time.time()
-    if (
-        active_host["device_id"] is None
-        or active_host["device_id"] == event.device_id
-        or (now - active_host["last_seen"]) > HOST_TIMEOUT_SEC
+            print(f" -> Synced {len(found_members)} members to DB: {resp.json()}")
+        except Exception as e:
+            print("Sync upload error:", e)
+
+
+def parse_visible_messages(xml_str: str) -> list[dict]:
+    root = ET.fromstring(xml_str)
+    messages = []
+    last_sender = None
+    my_lower = MY_PLATO_USERNAME.lower()
+
+    for container in root.findall(
+        ".//node[@resource-id='com.plato.android:id/item_message_entire_container']"
     ):
-        active_host["device_id"] = event.device_id
-        active_host["last_seen"] = now
-    else:
-        return {"reply": None, "replies": [], "action": None, "status": "standby"}
+        user_node = container.find(
+            ".//node[@resource-id='com.plato.android:id/message_header_user_name']"
+        )
+        text_node = container.find(
+            ".//node[@resource-id='com.plato.android:id/message_text_text']"
+        )
 
-    # Heartbeat ping from client.py when chat is quiet (delivers queued web dashboard actions)
-    if event.sender == "__heartbeat__":
-        queued = web_action_queue.popleft() if web_action_queue else None
-        return {"reply": None, "replies": [], "action": queued, "status": "heartbeat"}
+        if user_node is not None:
+            raw_sender = (user_node.attrib.get("text") or "").strip()
+            if raw_sender:
+                last_sender = raw_sender
 
-    buffer_activity(event.sender)
-    chat_history.append(f"{event.sender}: {event.text}")
+        if text_node is not None:
+            text = (text_node.attrib.get("text") or "").strip()
+            if not text:
+                continue
+            bounds = text_node.attrib.get("bounds") or ""
 
-    queued_web_action = web_action_queue.popleft() if web_action_queue else None
-    daily_sync_action = {"type": "sync_members"} if should_trigger_daily_member_sync() else None
+            is_self = bool(
+                (last_sender and last_sender.lower() == my_lower)
+                or (text in bot_sent_texts)
+                or text.startswith(BOT_TAG_PREFIX)
+                or text.startswith("▸")
+            )
+            if is_self:
+                last_sender = MY_PLATO_USERNAME
 
-    if not event.is_trigger:
-        return {
-            "reply": None,
-            "replies": [],
-            "action": queued_web_action or daily_sync_action,
-            "status": "logged",
-        }
+            messages.append({
+                "sender": last_sender or "Member",
+                "text": text,
+                "bounds": bounds,
+                "is_self": is_self,
+            })
 
-    if is_on_cooldown(event.text):
-        return {
-            "reply": None,
-            "replies": [],
-            "action": queued_web_action or daily_sync_action,
-            "status": "cooldown",
-        }
+    return messages
 
-    raw_reply, action = process_command(event.sender, event.text)
-    final_action = action or queued_web_action or daily_sync_action
 
-    if not raw_reply and not final_action:
-        return {"reply": None, "replies": [], "action": None, "status": "ignored"}
+def get_truly_new_messages(prev_texts: list[str], user_msgs: list[dict]) -> list[dict]:
+    if not user_msgs or not prev_texts:
+        return []
 
-    paginated = paginate_reply(raw_reply) if raw_reply else []
-    if raw_reply:
-        chat_history.append(f"{BOT_NAME}: {raw_reply}")
+    curr_texts = [m["text"] for m in user_msgs]
+    max_k = min(len(prev_texts), len(curr_texts))
+    for k in range(max_k, 0, -1):
+        if prev_texts[-k:] == curr_texts[:k]:
+            return user_msgs[k:]
 
-    return {
-        "reply": paginated[0] if paginated else None,
-        "replies": paginated,
-        "action": final_action,
-        "status": "ok",
-    }
+    prev_counts = Counter(prev_texts)
+    seen_in_curr = Counter()
+    new_items = []
+    for m in user_msgs:
+        t = m["text"]
+        seen_in_curr[t] += 1
+        if seen_in_curr[t] > prev_counts[t]:
+            new_items.append(m)
+
+    return new_items
+
+
+def find_live_bubble_and_viewport(target_text: str):
+    try:
+        rv = d(resourceId="com.plato.android:id/conversation_recycler_view")
+        rv_info = rv.info.get("bounds", {}) if rv.exists(timeout=0.2) else {}
+        rv_top = rv_info.get("top", 398)
+        rv_bottom = rv_info.get("bottom", 1450)
+
+        nodes = d(resourceId="com.plato.android:id/message_text_text", text=target_text)
+        count = nodes.count
+        if count > 0:
+            info = nodes[count - 1].info.get("bounds", {})
+            return (info["left"], info["top"], info["right"], info["bottom"]), rv_top, rv_bottom
+    except Exception:
+        pass
+    return None, 398, 1450
+
+
+def reply_to_message(msg: dict, replies: list[str]):
+    """Sends part 1/N as a quoted reply to msg, and parts 2/N..N/N immediately after."""
+    if not replies:
+        return
+
+    with ui_lock:
+        for idx, text_part in enumerate(replies):
+            bot_sent_texts.append(text_part)
+
+            if idx == 0:
+                live_bounds, rv_top, rv_bottom = find_live_bubble_and_viewport(msg["text"])
+                if not live_bounds and msg.get("bounds"):
+                    live_bounds = parse_bounds(msg["bounds"])
+
+                if live_bounds:
+                    x1, y1, x2, y2 = live_bounds
+                    y_tap = max(rv_top + 20, min((y1 + y2) // 2, rv_bottom - 20))
+                    x_tap = (x1 + x2) // 2
+
+                    if rv_top <= y_tap <= rv_bottom:
+                        d.long_click(x_tap, y_tap, duration=0.45)
+                        reply_btn = d(textMatches="(?i)^reply$")
+                        if reply_btn.exists(timeout=0.6):
+                            reply_btn.click()
+                            time.sleep(0.1)
+                        else:
+                            d.press("back")
+                            time.sleep(0.1)
+
+            recover_if_modal_open()
+            chat_box = d(resourceId="com.plato.android:id/plato_conversation_chat_box")
+            chat_box.set_text(text_part)
+            time.sleep(0.08)
+            d(resourceId="com.plato.android:id/plato_button_send").click()
+
+            if idx < len(replies) - 1:
+                time.sleep(0.45)
+
+
+def send_to_render(msg: dict, is_trigger: bool) -> tuple[list[str], dict | None]:
+    try:
+        resp = requests.post(
+            SERVER_URL,
+            json={
+                "device_id": DEVICE_ID,
+                "sender": msg.get("sender") or "Member",
+                "text": msg.get("text") or "",
+                "is_trigger": is_trigger,
+            },
+            headers={"X-Bot-Secret": BOT_SECRET},
+            timeout=50,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            replies = data.get("replies") or ([] if not data.get("reply") else [data["reply"]])
+            return replies, data.get("action")
+    except Exception as e:
+        print("Render request error:", e)
+    return [], None
+
+
+def worker_loop():
+    while True:
+        msg, is_trigger = command_queue.get()
+        try:
+            replies, action = send_to_render(msg, is_trigger)
+            if replies:
+                print(f" -> Replying to [{msg['sender']}]: {replies}")
+                reply_to_message(msg, replies)
+            if action:
+                atype = action.get("type")
+                if atype == "kick":
+                    execute_kick_action(action.get("targets") or [])
+                elif atype == "sync_members":
+                    execute_member_sync_action()
+        except Exception as e:
+            print("Worker error:", e)
+            ensure_on_chat_screen()
+        finally:
+            command_queue.task_done()
+
+
+threading.Thread(target=worker_loop, daemon=True).start()
+
+calibrate_ui()
+initial_msgs = parse_visible_messages(d.dump_hierarchy())
+prev_visible_texts = [m["text"] for m in initial_msgs if not m["is_self"]]
+last_wake_poke = time.time()
+
+print(f"Phone bridge live ({DEVICE_ID}) -> Render: {SERVER_URL}")
+
+while True:
+    try:
+        # Keep ColorOS screen awake past 30-min idle cap
+        if time.time() - last_wake_poke > 900:
+            with ui_lock:
+                d.press("wakeup")
+            last_wake_poke = time.time()
+
+        if ui_lock.locked():
+            time.sleep(0.05)
+            continue
+
+        with ui_lock:
+            if not d(resourceId="com.plato.android:id/plato_conversation_chat_box").exists(timeout=0.2):
+                time.sleep(0.2)
+                continue
+
+            xml = d.dump_hierarchy()
+            current_msgs = parse_visible_messages(xml)
+            user_msgs = [m for m in current_msgs if not m["is_self"]]
+            if not user_msgs:
+                time.sleep(0.15)
+                continue
+
+            new_msgs = get_truly_new_messages(prev_visible_texts, user_msgs)
+            prev_visible_texts = [m["text"] for m in user_msgs]
+
+        for msg in new_msgs:
+            msg_text = msg.get("text") or ""
+            print(f"[{msg['sender']}]: {msg_text}")
+            lower = msg_text.lower()
+            is_trigger = msg_text.startswith(PREFIX) or any(
+                f"@{alias}" in lower for alias in BOT_ALIASES
+            )
+            command_queue.put((msg, is_trigger))
+
+        time.sleep(0.15)
+
+    except Exception as e:
+        print("Reader error:", e)
+        time.sleep(0.3)
