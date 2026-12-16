@@ -1350,7 +1350,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <option value="gc">IN GC / ANYWHERE</option>
         <option value="nogc">DM / PUBLIC / RANKED</option>
       </select>
-      <input type="number" id="qCount" min="1" max="5" value="2" placeholder="GAMES">
+      <input type="number" id="qCount" min="1" max="5" value="1" placeholder="GAMES">
       <input type="number" id="qPlayers" min="2" max="16" placeholder="MIN P (AUTO)">
       <button onclick="saveQuest()">[SET QUEST]</button>
       <button class="danger" onclick="clearQuest()">[CLEAR]</button>
