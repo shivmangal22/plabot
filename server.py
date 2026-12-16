@@ -28,6 +28,9 @@ GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 # Per-user daily Gemini AI command limit (resets at 1:30 PM IST / midnight PT)
 DAILY_AI_LIMIT = 40
 
+# Per-user daily !quest command limit (resets at 5:30 AM IST)
+DAILY_QUEST_USER_LIMIT = 4
+
 MAX_MSG_CHARS = 245
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
@@ -51,20 +54,23 @@ ERROR_FALLBACKS = [
 ]
 
 QUEST_REFRESH_REPLIES = [
-    "🔄 Daily quest just refreshed at 5:30AM IST! Admins are updating today's quest—check back soon!",
+    "🔄 Daily quest just refreshed at 5:30 AM IST! Admins are updating today's quest—check back soon!",
     "⏳ Hold tight! Today's quest board is currently refreshing—come back in a bit once admins set it!",
     "🌅 New day, new Plato quest! We're still updating today's quest data—check back soon!",
 ]
 
 QUEST_NOT_IN_GC_REPLIES = [
-    "🚫 Nice try, but today's {game} quest ({games}x) can't be completed in a private GC! Plato wants DM/Public/Ranked/Quick-Play for this one.",
+    "🚫 Nice try, but today's {game} quest ({games}x) can't be completed in a private GC! Plato wants DM / Public / Ranked / Quick-Play for this one.",
     "🚷 Can't cheese this one here! Today's {game} quest ({games}x) has to be played outside the GC (Public/DM/Ranked).",
     "🎭 Plato said 'not in private groups' for today's {game} quest ({games}x)—go conquer Public rooms or Quick-Play!",
 ]
 
 # Default minimum players for multi-player minimum games when omitted
 GAME_MIN_PLAYERS_DEFAULTS = {
-    "rockcard":3,
+    "spades": 4,
+    "hearts": 4,
+    "bridge": 4,
+    "euchre": 4,
     "werewolf": 7,
 }
 
@@ -94,6 +100,10 @@ last_gotd_request_ts = 0.0
 ai_usage_lock = threading.Lock()
 ai_usage_cache: dict[str, tuple[str, int]] = {}  # { user_lower: (quota_day_key, used_count) }
 
+# --- Per-User Daily !quest Usage Cache (synced with MongoDB, resets 5:30 AM IST) ---
+quest_usage_lock = threading.Lock()
+quest_usage_cache: dict[str, tuple[str, int]] = {}  # { user_lower: (quest_day_key, used_count) }
+
 
 def infer_min_players(game_name: str, explicit_players: int | None = None) -> int:
     if explicit_players is not None and explicit_players >= 2:
@@ -109,6 +119,13 @@ def get_ai_quota_day_key() -> str:
     """Returns current Gemini quota day key (resets daily at 13:30 IST / 00:00 PT)."""
     now_ist = datetime.now(IST)
     shifted = now_ist - timedelta(hours=13, minutes=30)
+    return shifted.strftime("%Y-%m-%d")
+
+
+def get_quest_day_key() -> str:
+    """Returns current daily quest day key (resets daily at 05:30 IST)."""
+    now_ist = datetime.now(IST)
+    shifted = now_ist - timedelta(hours=5, minutes=30)
     return shifted.strftime("%Y-%m-%d")
 
 
@@ -165,6 +182,67 @@ def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
             )
         except Exception as e:
             print("AI limit MongoDB update error:", e)
+
+    return True, new_used
+
+
+def get_user_quest_usage(username: str) -> int:
+    """Returns how many times username has used !quest in the current 5:30 AM IST day."""
+    key = username.lower().strip()
+    day_key = get_quest_day_key()
+
+    with quest_usage_lock:
+        cached = quest_usage_cache.get(key)
+        if cached and cached[0] == day_key:
+            return cached[1]
+
+    used = 0
+    if members_col is not None:
+        doc = members_col.find_one({"_id": key}, {"quest_day_key": 1, "quest_daily_used": 1})
+        if doc and doc.get("quest_day_key") == day_key:
+            used = int(doc.get("quest_daily_used", 0))
+
+    with quest_usage_lock:
+        quest_usage_cache[key] = (day_key, used)
+    return used
+
+
+def check_and_consume_quest_limit(username: str) -> tuple[bool, int]:
+    """
+    Enforces max DAILY_QUEST_USER_LIMIT (4) !quest uses per user per day (resets 5:30 AM IST).
+    Returns (allowed, updated_used_count).
+    """
+    key = username.lower().strip()
+    day_key = get_quest_day_key()
+    current_used = get_user_quest_usage(username)
+
+    if current_used >= DAILY_QUEST_USER_LIMIT:
+        return False, current_used
+
+    new_used = current_used + 1
+    with quest_usage_lock:
+        quest_usage_cache[key] = (day_key, new_used)
+
+    if members_col is not None:
+        try:
+            members_col.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "username": username,
+                        "quest_day_key": day_key,
+                        "quest_daily_used": new_used,
+                    },
+                    "$setOnInsert": {
+                        "weekly_msgs": 0,
+                        "total_msgs": 0,
+                        "last_seen": time.time(),
+                    },
+                },
+                upsert=True,
+            )
+        except Exception as e:
+            print("Quest limit MongoDB update error:", e)
 
     return True, new_used
 
@@ -286,11 +364,13 @@ def ensure_db_initialized_and_check_reset():
         updates["last_reset_ts"] = latest_reset_boundary
         print("Weekly message counters reset for Tuesday 5:00 PM IST!")
 
-    # Reset daily quest at 5:30 AM IST
+    # Reset daily quest & per-user !quest counters at 5:30 AM IST
     if cfg.get("last_quest_reset_ts", 0) < latest_quest_boundary:
         updates["daily_quest"] = None
         updates["last_quest_reset_ts"] = latest_quest_boundary
-        print("Daily quest wiped for 5:30 AM IST reset!")
+        with quest_usage_lock:
+            quest_usage_cache.clear()
+        print("Daily quest & user !quest counters reset for 5:30 AM IST!")
 
     if updates:
         config_col.update_one({"_id": "bot_config"}, {"$set": updates})
@@ -648,8 +728,8 @@ def parse_setquest_args(arg: str) -> tuple[dict | None, str | None]:
 
     if num_games < 1 or num_games > 5:
         return None, "⚠️ Number of quest games must be between 1 and 5."
-    if explicit_players is not None and (explicit_players < 2 or explicit_players > 16):
-        return None, "⚠️ Min players must be between 2 and 16."
+    if explicit_players is not None and (explicit_players < 2 or explicit_players > 20):
+        return None, "⚠️ Min players must be between 2 and 20."
 
     min_players = infer_min_players(game_name, explicit_players)
     return {
@@ -737,7 +817,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- General Member Command: !quest ---
+    # --- General Member Command: !quest (max 4 times per user per day to prevent win farming) ---
     if cmd == "quest":
         if arg:
             return "⚠️ Usage: !quest", None
@@ -755,6 +835,14 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             msg = random.choice(QUEST_NOT_IN_GC_REPLIES).format(game=g_title, games=num_games)
             return msg, None
 
+        allowed, used_count = check_and_consume_quest_limit(sender)
+        if not allowed:
+            return (
+                f"🚫 Stop farming wins, {sender}! You've reached your daily !quest limit ({DAILY_QUEST_USER_LIMIT}/{DAILY_QUEST_USER_LIMIT}).\n"
+                f"Resets at 5:30 AM IST.",
+                None,
+            )
+
         action = {
             "type": "create_game",
             "game": quest["game"],
@@ -766,7 +854,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         plural = "game" if num_games == 1 else "games"
         return (
             f"🎯 Today's Quest: {g_title} ({num_games} {plural} • {min_players}P)\n"
-            f"🎮 Creating {num_games} {g_title} {plural} in GC...",
+            f"🎮 Creating {num_games} {g_title} {plural} in GC... [{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
             action,
         )
 
@@ -797,7 +885,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
-            return f"📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
+            return f" \n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
 
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
@@ -845,7 +933,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return f"✨ Everyone has >= {min_msgs} msg(s) since Tue 5PM!", None
         entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"Inactives having <{min_msgs} msgs ({len(inactive)}):\n{entries}{suffix}", None
+        return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
     # --- Single-Target Kick Only (!kick @username) ---
     if cmd == "kick":
@@ -926,7 +1014,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
                 upsert=True,
             )
         return (
-            f" Game of the Day set to {format_game_summary(gotd_doc)} 🌟\n⏰ Auto-creates every hour at N:00 IST.",
+            f"🌟 Game of the Day set to {format_game_summary(gotd_doc)}!\n⏰ Auto-creates every hour at N:00 IST.",
             None,
         )
 
@@ -1342,16 +1430,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="term-box">
-    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30AM IST</div>
+    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30 IST (MAX 4/USER)</div>
     <div id="questStatus" class="quest-banner">[STATUS: NO QUEST SET FOR TODAY]</div>
     <div class="quest-grid">
-      <input type="text" id="qGame" placeholder="GAME NAME (e.g. Minesweepers)">
+      <input type="text" id="qGame" placeholder="GAME NAME (e.g. Bingo)">
       <select id="qWhere">
         <option value="gc">IN GC / ANYWHERE</option>
         <option value="nogc">DM / PUBLIC / RANKED</option>
       </select>
-      <input type="number" id="qCount" min="1" max="5" value="1" placeholder="GAMES">
-      <input type="number" id="qPlayers" min="2" max="16" placeholder="MIN P (AUTO)">
+      <input type="number" id="qCount" min="1" max="5" value="2" placeholder="GAMES">
+      <input type="number" id="qPlayers" min="2" max="20" placeholder="MIN P (AUTO)">
       <button onclick="saveQuest()">[SET QUEST]</button>
       <button class="danger" onclick="clearQuest()">[CLEAR]</button>
     </div>
@@ -1370,7 +1458,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="chip-group-lbl">[ADMINS LIST]</div>
     <div class="chips" id="adminChips"></div>
 
-    <div class="chip-group-lbl">[WHITELISTED]</div>
+    <div class="chip-group-lbl">[WHITELISTED / PROTECTED]</div>
     <div class="chips" id="wlChips"></div>
   </div>
 
@@ -1472,7 +1560,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         qs.textContent = `[ACTIVE QUEST: ${q.game.toUpperCase()} | ${q.num_games} GAME(S) | ${q.min_players}P | ${modeLabel}]`;
       } else {
         qs.className = 'quest-banner';
-        qs.textContent = '[STATUS: NO QUEST SET FOR TODAY // REFRESHES 05:30 IST]';
+        qs.textContent = '[STATUS: NO QUEST SET FOR TODAY | REFRESHES 05:30 IST]';
       }
 
       renderChips();
