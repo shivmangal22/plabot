@@ -581,11 +581,14 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             )
         return f"🔐 {target_user} verified as Bot Admin.", None
 
-    # --- Strict !limit @username Only ---
+    # --- Check Daily AI Command Limit (!limit or !limit @username) ---
     if cmd == "limit":
-        target = parse_single_username(arg) if arg else None
-        if not target:
-            return "⚠️ Usage: !limit @username", None
+        if arg:
+            target = parse_single_username(arg)
+            if not target:
+                return "⚠️ Usage: !limit [@username]", None
+        else:
+            target = sender
         used = get_user_ai_usage(target)
         remaining = max(0, DAILY_AI_LIMIT - used)
         return (
