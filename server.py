@@ -492,9 +492,20 @@ def judge_prompt(sender: str, mode_rules: str) -> str:
     return ask_gemini(sender, f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
 
 
+def parse_single_username(arg: str) -> str | None:
+    """Validates that arg contains exactly one valid username token (with or without leading @)."""
+    tokens = [t.strip() for t in re.split(r"\s+", arg.strip()) if t.strip()]
+    if len(tokens) != 1:
+        return None
+    cleaned = tokens[0].lstrip("@")
+    if not cleaned or not re.match(r"^[a-zA-Z0-9_.\-]+$", cleaned):
+        return None
+    return cleaned
+
+
 def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, str | None]:
     if not arg or not arg.strip():
-        return None, f"Usage: \n{cmd_label} <game> <players>=4+ [specify other options clearly]\nExample: {cmd_label} bingo 15 Blackout"
+        return None, f"Usage: \n{cmd_label} [game] [players]=4+ [specify other options clearly]\nExample: {cmd_label} bingo 15 Blackout"
 
     m = re.match(r"^([a-zA-Z0-9\-\s]+?)\s+(\d+)(?:\s+(.*))?$", arg.strip())
     if not m:
@@ -559,9 +570,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not arg or config_col is None or not ADMIN_SECRET:
             return None, None
         sub = arg.split()
-        if sub[0] != ADMIN_SECRET:
+        if len(sub) > 2 or sub[0] != ADMIN_SECRET:
             return None, None
-        target_user = sub[1].lstrip("@") if len(sub) > 1 else sender
+        target_user = sub[1].lstrip("@") if len(sub) == 2 else sender
         if not is_admin(target_user):
             config_col.update_one(
                 {"_id": "bot_config"},
@@ -570,22 +581,27 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             )
         return f"🔐 {target_user} verified as Bot Admin.", None
 
-    # --- Check Daily AI Command Limit (!limit or !limit @username) ---
+    # --- Strict !limit @username Only ---
     if cmd == "limit":
-        target = arg.lstrip("@").strip() if arg else sender
+        target = parse_single_username(arg) if arg else None
+        if not target:
+            return "⚠️ Usage: !limit @username", None
         used = get_user_ai_usage(target)
         remaining = max(0, DAILY_AI_LIMIT - used)
         return (
-            f"⚡ AI Limit for {target}\nUsed: {used}/{DAILY_AI_LIMIT} • Remaining: {remaining}\n(Resets daily at 1:30 PM IST)",
+            f" AI Limit for {target} ⚡\nUsed: {used}/{DAILY_AI_LIMIT} • Remaining: {remaining}\n(Resets daily at 1:30PM IST)",
             None,
         )
 
+    # --- Stats / Top Leaderboard (!stats or !stats @username) ---
     if cmd in ("stats", "top"):
         if members_col is None:
             return "MongoDB not connected yet.", None
         flush_activity_buffer(force=True)
         if arg:
-            target = arg.lstrip("@").strip()
+            target = parse_single_username(arg)
+            if not target:
+                return f"⚠️ Usage: !{cmd} [@username]", None
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
@@ -594,16 +610,20 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
             return "No weekly messages tracked yet!", None
-        board = " ✪ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
+        board = " ♨︎ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
         return f" Top 10 in weekly msgs:\n{board}", None
 
     if cmd == "admins":
+        if arg:
+            return "⚠️ Usage: !admins", None
         cfg = get_config()
         return f"👑 Bot Admins:\n{', '.join(cfg.get('admins', []))}", None
 
     if cmd == "syncmembers":
         if not is_admin(sender):
             return "Only admins can trigger a full GC member sync.", None
+        if arg:
+            return "⚠️ Usage: !syncmembers", None
         return "🔄 Scanning Group Details to sync new members into List...", {"type": "sync_members"}
 
     if cmd == "whitelist":
@@ -612,7 +632,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         cfg = get_config()
         if not arg:
             return f"🛡️ Whitelisted:\n{', '.join(cfg.get('whitelist', []))}", None
-        target = arg.lstrip("@").strip()
+        target = parse_single_username(arg)
+        if not target:
+            return "⚠️ Usage: !whitelist [@username]", None
         existing = next((u for u in cfg.get("whitelist", []) if u.lower() == target.lower()), None)
         if existing:
             config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": existing}})
@@ -623,6 +645,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "inactive":
         if not is_admin(sender):
             return "Only admins can run the weekly inactivity audit.", None
+        if arg and not arg.isdigit():
+            return "⚠️ Usage: !inactive [min_msgs]", None
         min_msgs = int(arg) if arg.isdigit() else 1
         inactive = get_inactive_users(min_msgs=min_msgs)
         if not inactive:
@@ -631,13 +655,13 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
         return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
+    # --- Single-Target Kick Only (!kick @username) ---
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
-        raw_targets = [t.lstrip("@").strip() for t in re.split(r"\s+", arg) if t.strip()]
-        if len(raw_targets) != 1:
+        target = parse_single_username(arg) if arg else None
+        if not target:
             return "⚠️ Kick a single person at a time.\nUsage: !kick @username", None
-        target = raw_targets[0]
         return (
             f"👋 Removing {target} from the GC...",
             {"type": "kick", "targets": [target]},
@@ -647,8 +671,10 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "accfrs":
         if not is_admin(sender):
             return "Only admins can trigger !accfrs.", None
+        if arg:
+            return "⚠️ Usage: !accfrs", None
         return (
-            "🤝 Accepting all pending friend requests...",
+            " Accepting all pending friend requests 🤝 ...",
             {"type": "accept_friend_requests"},
         )
 
@@ -656,8 +682,10 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "invite":
         if not is_admin(sender):
             return "Only admins can trigger !invite.", None
+        if arg:
+            return "⚠️ Usage: !invite", None
         return (
-            "📨 Inviting all friends into the GC...",
+            " Inviting all friends into the GC 📨...",
             {"type": "invite_all_members"},
         )
 
@@ -668,7 +696,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if err:
             return err, None
         return (
-            f"🎮 Creating {format_game_summary(action)}...",
+            f"🎮 Creating {format_game_summary(action)}",
             action,
         )
 
@@ -716,6 +744,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         return ask_gemini(sender, f"{sender} says to you: '{arg}'"), None
 
     if cmd == "help":
+        if arg:
+            return "⚠️ Usage: !help", None
         return (
             " Commands: "
             "!limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎 Admin cmds: !gotd, !cgame, !accfrs, !invite"
@@ -723,17 +753,22 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
     if cmd == "ai":
         if not arg:
-            return "Drop a prompt after !ai (e.g. !ai give me a smooth comeback)", None
+            return "⚠️ Usage: !ai [your prompt]", None
         return ask_gemini(sender, f"{sender} asks: '{arg}'"), None
 
     if cmd == "roast":
-        target = arg.lstrip("@") if arg else sender
+        if arg:
+            target = parse_single_username(arg)
+            if not target:
+                return "⚠️ Usage: !roast [@username]", None
+        else:
+            target = sender
         return ask_gemini(sender, f"Give a funny, teasing, lighthearted roast of '{target}' using the recent chat vibe."), None
 
     if cmd == "ship":
         names = [n.lstrip("@") for n in re.split(r"\s+", arg) if n]
-        if len(names) < 2:
-            return "Usage: !ship @user1 @user2", None
+        if len(names) != 2:
+            return "⚠️ Usage: !ship @user1 @user2", None
         a, b = names[0], names[1]
         pair_key = "".join(sorted([a.lower(), b.lower()]))
         score = sum(ord(c) * (i + 1) for i, c in enumerate(pair_key)) % 101
@@ -743,7 +778,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "rizzcheck":
         line = f"Pickup line: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
         if not line:
-            return "Usage: !rizzcheck [pickup line]", None
+            return "⚠️ Usage: !rizzcheck [pickup line]", None
         return judge_prompt(
             sender,
             f"Rate this rizz: {line}. Start with a score like '💘 W RIZZ (6-10/10) —' or '📉 L RIZZ (1-5/10) —' followed by a cheeky, funny critique."
