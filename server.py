@@ -25,6 +25,9 @@ PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
+# Per-user daily Gemini AI command limit (resets at 1:30 PM IST / midnight PT)
+DAILY_AI_LIMIT = 40
+
 MAX_MSG_CHARS = 245
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
@@ -40,7 +43,6 @@ ERROR_FALLBACKS = [
 ]
 
 chat_history = deque(maxlen=20)
-recent_wyr = deque(maxlen=15)
 recently_triggered = {}
 COOLDOWN_SEC = 10.0
 
@@ -61,6 +63,79 @@ pending_updates: dict[str, dict] = {}
 last_flush_ts = time.time()
 last_sync_request_ts = 0.0
 last_gotd_request_ts = 0.0
+
+# --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
+ai_usage_lock = threading.Lock()
+ai_usage_cache: dict[str, tuple[str, int]] = {}  # { user_lower: (quota_day_key, used_count) }
+
+
+def get_ai_quota_day_key() -> str:
+    """Returns current Gemini quota day key (resets daily at 13:30 IST / 00:00 PT)."""
+    now_ist = datetime.now(IST)
+    shifted = now_ist - timedelta(hours=13, minutes=30)
+    return shifted.strftime("%Y-%m-%d")
+
+
+def get_user_ai_usage(username: str) -> int:
+    """Returns how many AI commands username has used in the current quota day."""
+    key = username.lower().strip()
+    day_key = get_ai_quota_day_key()
+
+    with ai_usage_lock:
+        cached = ai_usage_cache.get(key)
+        if cached and cached[0] == day_key:
+            return cached[1]
+
+    used = 0
+    if members_col is not None:
+        doc = members_col.find_one({"_id": key}, {"ai_day_key": 1, "ai_daily_used": 1})
+        if doc and doc.get("ai_day_key") == day_key:
+            used = int(doc.get("ai_daily_used", 0))
+
+    with ai_usage_lock:
+        ai_usage_cache[key] = (day_key, used)
+    return used
+
+
+def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
+    """
+    Checks if username is under DAILY_AI_LIMIT.
+    If allowed, increments their daily count and returns (True, new_used_count).
+    If maxed out, returns (False, DAILY_AI_LIMIT).
+    """
+    key = username.lower().strip()
+    day_key = get_ai_quota_day_key()
+    current_used = get_user_ai_usage(username)
+
+    if current_used >= DAILY_AI_LIMIT:
+        return False, current_used
+
+    new_used = current_used + 1
+    with ai_usage_lock:
+        ai_usage_cache[key] = (day_key, new_used)
+
+    if members_col is not None:
+        try:
+            members_col.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "username": username,
+                        "ai_day_key": day_key,
+                        "ai_daily_used": new_used,
+                    },
+                    "$setOnInsert": {
+                        "weekly_msgs": 0,
+                        "total_msgs": 0,
+                        "last_seen": time.time(),
+                    },
+                },
+                upsert=True,
+            )
+        except Exception as e:
+            print("AI limit MongoDB update error:", e)
+
+    return True, new_used
 
 
 def paginate_reply(raw_text: str) -> list[str]:
@@ -262,10 +337,6 @@ def format_game_summary(game_cfg: dict) -> str:
 
 
 def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
-    """
-    At each N:00 IST (within minutes 00-04), triggers automatic creation of the
-    Game of the Day (!gotd) once per hour slot.
-    """
     global last_gotd_request_ts
     if config_col is None:
         return None, None
@@ -301,7 +372,7 @@ def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
         "options": gotd.get("options", []),
     }
     hour_label = now_ist.strftime("%I:00 %p IST").lstrip("0")
-    msg = f" ⏰ {hour_label} Game of the Day!\n🎮 Auto-creating {format_game_summary(action)}..."
+    msg = f" ⏰ {hour_label}\n🎮 Creating Hourly game!\n{format_game_summary(action)}"
     return msg, action
 
 
@@ -377,7 +448,11 @@ def is_on_cooldown(text: str) -> bool:
     return False
 
 
-def ask_gemini(instruction: str, max_tokens: int = 110) -> str:
+def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
+    allowed, used = check_and_consume_ai_limit(sender)
+    if not allowed:
+        return f" Congratulations🎉\n🚫 Daily max AI limit ({DAILY_AI_LIMIT}/{DAILY_AI_LIMIT}) reached for you!\nResets at 1:30 PM IST."
+
     recent_context = "\n".join(chat_history)
     prompt = (
         f"You are {BOT_NAME}, a witty, formal-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
@@ -414,14 +489,10 @@ def get_last_chat_message(exclude_sender: str = "") -> str | None:
 
 
 def judge_prompt(sender: str, mode_rules: str) -> str:
-    return ask_gemini(f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
+    return ask_gemini(sender, f"Triggered by {sender}. {mode_rules} Output ONLY the verdict and punchy reason.")
 
 
 def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, str | None]:
-    """
-    Parses: <game_name> <players>=4+ [Live] [OptionKey:OptionVal | OptionVal ...]
-    Returns (action_payload, error_message).
-    """
     if not arg or not arg.strip():
         return None, f"Usage: \n{cmd_label} <game> <players>=4+ [specify other options clearly]\nExample: {cmd_label} bingo 15 Blackout"
 
@@ -474,7 +545,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     lower = text.lower()
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
-        return ask_gemini(f"Reply directly to {sender} who tagged you in chat: '{text}'"), None
+        return ask_gemini(sender, f"Reply directly to {sender} who tagged you in chat: '{text}'"), None
 
     if not text.startswith(PREFIX):
         return None, None
@@ -499,6 +570,16 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             )
         return f"🔐 {target_user} verified as Bot Admin.", None
 
+    # --- Check Daily AI Command Limit (!limit or !limit @username) ---
+    if cmd == "limit":
+        target = arg.lstrip("@").strip() if arg else sender
+        used = get_user_ai_usage(target)
+        remaining = max(0, DAILY_AI_LIMIT - used)
+        return (
+            f"⚡ AI Limit for {target}\nUsed: {used}/{DAILY_AI_LIMIT} • Remaining: {remaining}\n(Resets daily at 1:30 PM IST)",
+            None,
+        )
+
     if cmd in ("stats", "top"):
         if members_col is None:
             return "MongoDB not connected yet.", None
@@ -508,12 +589,12 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
-            return f"\n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
+            return f" \n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
 
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
             return "No weekly messages tracked yet!", None
-        board = " 💎 ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
+        board = " ✪ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
         return f" Top 10 in weekly msgs:\n{board}", None
 
     if cmd == "admins":
@@ -550,7 +631,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
         return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
-    # --- Single-Target Kick Only ---
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
@@ -563,7 +643,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "kick", "targets": [target]},
         )
 
-    # --- Admin-Only Manual Create Game (!cgame <game> <players>=4+ [Live] [options]) ---
     if cmd == "cgame":
         if not is_admin(sender):
             return "Only admins can create games with !cgame.", None
@@ -575,7 +654,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             action,
         )
 
-    # --- Game of the Day (!gotd <game> <players>=4+ [options] | !gotd | !gotd off) ---
     if cmd == "gotd":
         cfg = get_config()
         if not arg:
@@ -616,23 +694,23 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
     if cmd in BOT_ALIASES:
         if not arg:
-            return ask_gemini(f"{sender} called your name in chat. Drop a flirty, witty one-liner."), None
-        return ask_gemini(f"{sender} says to you: '{arg}'"), None
+            return ask_gemini(sender, f"{sender} called your name in chat. Drop a flirty, witty one-liner."), None
+        return ask_gemini(sender, f"{sender} says to you: '{arg}'"), None
 
     if cmd == "help":
         return (
             "🤖 Commands:\n"
-            "!gotd, !cgame, !ai, !roast, !ship, !wyr, !cap, !sop, !rizzcheck, !tier, !top, !stats, or tag me"
+            "!limit, !gotd, !cgame, !ai, !roast, !ship, !rizzcheck, !top, !stats"
         ), None
 
     if cmd == "ai":
         if not arg:
             return "Drop a prompt after !ai (e.g. !ai give me a smooth comeback)", None
-        return ask_gemini(f"{sender} asks: '{arg}'"), None
+        return ask_gemini(sender, f"{sender} asks: '{arg}'"), None
 
     if cmd == "roast":
         target = arg.lstrip("@") if arg else sender
-        return ask_gemini(f"Give a funny, teasing, lighthearted roast of '{target}' using the recent chat vibe."), None
+        return ask_gemini(sender, f"Give a funny, teasing, lighthearted roast of '{target}' using the recent chat vibe."), None
 
     if cmd == "ship":
         names = [n.lstrip("@") for n in re.split(r"\s+", arg) if n]
@@ -644,34 +722,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         vibe = "Soulmates 💍" if score > 80 else "Chaotic duo 🔥" if score > 45 else "Pure disaster 💀"
         return f"💘🥰🤪 \n{a} x {b} = {score}%\n({vibe})", None
 
-    if cmd == "wyr":
-        avoid_list = "; ".join(recent_wyr) if recent_wyr else "none yet"
-        theme = f"Topic: '{arg}'." if arg else "Topic: spicy gaming dilemmas, flirting/dating, or chaotic everyday choices."
-        question = ask_gemini(
-            f"Create ONE original, hilarious 'Would You Rather' question for a group chat. {theme} "
-            f"Format strictly as: 'Would you rather [Option A] OR [Option B]?' in 1-2 short sentences. "
-            f"Avoid repeating: {avoid_list}"
-        )
-        recent_wyr.append(question)
-        return f"🤔 {question}", None
-
-    if cmd == "cap":
-        target_claim = f"Claim: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
-        if not target_claim:
-            return "Usage: !cap [claim] (or send it right after someone makes a bold claim!)", None
-        return judge_prompt(
-            sender,
-            f"Judge this statement: {target_claim}. Start with either '🧢 CAP —' or '✅ FACT —' followed by a witty, sarcastic 1-sentence reason."
-        ), None
-
-    if cmd == "sop":
-        if not arg:
-            return "Usage: !sop [character / celebrity / food / weird habit]", None
-        return judge_prompt(
-            sender,
-            f"Play Smash or Pass on: '{arg}'. Start with either '🔥 SMASH —' or '💀 PASS —' followed by a flirty or hilarious 1-sentence reason."
-        ), None
-
     if cmd == "rizzcheck":
         line = f"Pickup line: '{arg}'" if arg else get_last_chat_message(exclude_sender=sender)
         if not line:
@@ -679,20 +729,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         return judge_prompt(
             sender,
             f"Rate this rizz: {line}. Start with a score like '💘 W RIZZ (6-10/10) —' or '📉 L RIZZ (1-5/10) —' followed by a cheeky, funny critique."
-        ), None
-
-    if cmd == "tier":
-        if not arg:
-            return "Usage: !tier item1, item2, item3 (separate with commas or spaces)", None
-        items = [i.strip() for i in re.split(r"[,|\n]+", arg) if i.strip()]
-        if len(items) < 2:
-            items = [i.strip() for i in arg.split() if i.strip()]
-        if len(items) < 2:
-            return "Give at least 2 things to rank! (e.g. !tier Ocho, Pool, Ludo)", None
-        joined = ", ".join(items[:8])
-        return judge_prompt(
-            sender,
-            f"Rank these items into S-Tier, Mid, and Trash-Tier in 2 punchy lines with funny micro-reasons: {joined}."
         ), None
 
     return None, None
@@ -1220,7 +1256,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 def dashboard_ui():
     return DASHBOARD_HTML
 
@@ -1382,7 +1418,6 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
     buffer_activity(event.sender)
     chat_history.append(f"{event.sender}: {event.text}")
 
-    # Check scheduled tasks: hourly N:00 IST Game of the Day, and 4:00 AM IST member roster sync
     gotd_msg, gotd_action = check_hourly_gotd_trigger()
     daily_sync_action = {"type": "sync_members"} if should_trigger_daily_member_sync() else None
     scheduled_action = gotd_action or daily_sync_action
