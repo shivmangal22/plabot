@@ -50,6 +50,24 @@ ERROR_FALLBACKS = [
     "💤 Signal lag from Valhalla, let me rest my sass module for a few seconds...",
 ]
 
+QUEST_REFRESH_REPLIES = [
+    "🔄 Daily quest just refreshed at 5:30AM IST! Admins are updating today's quest—check back soon!",
+    "⏳ Hold tight! Today's quest board is currently refreshing—come back in a bit once admins set it!",
+    "🌅 New day, new Plato quest! We're still updating today's quest data—check back soon!",
+]
+
+QUEST_NOT_IN_GC_REPLIES = [
+    "🚫 Nice try, but today's {game} quest ({games}x) can't be completed in a private GC! Plato wants DM/Public/Ranked/Quick-Play for this one.",
+    "🚷 Can't cheese this one here! Today's {game} quest ({games}x) has to be played outside the GC (Public/DM/Ranked).",
+    "🎭 Plato said 'not in private groups' for today's {game} quest ({games}x)—go conquer Public rooms or Quick-Play!",
+]
+
+# Default minimum players for multi-player minimum games when omitted
+GAME_MIN_PLAYERS_DEFAULTS = {
+    "rockcard":3,
+    "werewolf": 7,
+}
+
 chat_history = deque(maxlen=20)
 recently_triggered = {}
 COOLDOWN_SEC = 10.0
@@ -75,6 +93,16 @@ last_gotd_request_ts = 0.0
 # --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
 ai_usage_lock = threading.Lock()
 ai_usage_cache: dict[str, tuple[str, int]] = {}  # { user_lower: (quota_day_key, used_count) }
+
+
+def infer_min_players(game_name: str, explicit_players: int | None = None) -> int:
+    if explicit_players is not None and explicit_players >= 2:
+        return explicit_players
+    low = game_name.lower().strip()
+    for key, val in GAME_MIN_PLAYERS_DEFAULTS.items():
+        if key in low:
+            return val
+    return 2
 
 
 def get_ai_quota_day_key() -> str:
@@ -106,11 +134,6 @@ def get_user_ai_usage(username: str) -> int:
 
 
 def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
-    """
-    Checks if username is under DAILY_AI_LIMIT.
-    If allowed, increments their daily count and returns (True, new_used_count).
-    If maxed out, returns (False, DAILY_AI_LIMIT).
-    """
     key = username.lower().strip()
     day_key = get_ai_quota_day_key()
     current_used = get_user_ai_usage(username)
@@ -226,11 +249,21 @@ def get_latest_tuesday_5pm_ist() -> float:
     return target.timestamp()
 
 
+def get_latest_530am_ist() -> float:
+    """Returns timestamp of the most recent 5:30 AM IST boundary (daily quest reset)."""
+    now_ist = datetime.now(IST)
+    target = now_ist.replace(hour=5, minute=30, second=0, microsecond=0)
+    if now_ist < target:
+        target -= timedelta(days=1)
+    return target.timestamp()
+
+
 def ensure_db_initialized_and_check_reset():
     if config_col is None or members_col is None:
         return
 
     latest_reset_boundary = get_latest_tuesday_5pm_ist()
+    latest_quest_boundary = get_latest_530am_ist()
     cfg = config_col.find_one({"_id": "bot_config"})
 
     if not cfg:
@@ -242,16 +275,25 @@ def ensure_db_initialized_and_check_reset():
             "last_member_sync_date": "",
             "gotd": None,
             "last_gotd_hour_key": "",
+            "daily_quest": None,
+            "last_quest_reset_ts": latest_quest_boundary,
         })
         return
 
+    updates = {}
     if cfg.get("last_reset_ts", 0) < latest_reset_boundary:
         members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
-        config_col.update_one(
-            {"_id": "bot_config"},
-            {"$set": {"last_reset_ts": latest_reset_boundary}},
-        )
+        updates["last_reset_ts"] = latest_reset_boundary
         print("Weekly message counters reset for Tuesday 5:00 PM IST!")
+
+    # Reset daily quest at 5:30 AM IST
+    if cfg.get("last_quest_reset_ts", 0) < latest_quest_boundary:
+        updates["daily_quest"] = None
+        updates["last_quest_reset_ts"] = latest_quest_boundary
+        print("Daily quest wiped for 5:30 AM IST reset!")
+
+    if updates:
+        config_col.update_one({"_id": "bot_config"}, {"$set": updates})
 
 
 def flush_activity_buffer(force: bool = False):
@@ -341,7 +383,7 @@ def format_game_summary(game_cfg: dict) -> str:
             for o in game_cfg["options"]
         ]
         extra_str = f" ({', '.join(formatted)})"
-    return f"{game_cfg['game'].title()} [{game_cfg['players']}P • {extra_str}]"
+    return f"{game_cfg['game'].title()} [{game_cfg['players']}P • Live{extra_str}]"
 
 
 def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
@@ -378,6 +420,7 @@ def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
         "players": gotd["players"],
         "mode": "Live",
         "options": gotd.get("options", []),
+        "count": 1,
     }
     hour_label = now_ist.strftime("%I:00 %p IST").lstrip("0")
     msg = f" ⏰ {hour_label}\n🎮 Creating Hourly game!\n{format_game_summary(action)}"
@@ -386,11 +429,12 @@ def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
 
 def get_config() -> dict:
     if config_col is None:
-        return {"admins": DEFAULT_ADMINS, "whitelist": DEFAULT_ADMINS}
+        return {"admins": DEFAULT_ADMINS, "whitelist": DEFAULT_ADMINS, "daily_quest": None}
     ensure_db_initialized_and_check_reset()
     return config_col.find_one({"_id": "bot_config"}) or {
         "admins": DEFAULT_ADMINS,
         "whitelist": DEFAULT_ADMINS,
+        "daily_quest": None,
     }
 
 
@@ -437,6 +481,14 @@ class MemberSyncPayload(BaseModel):
 class RoleOpPayload(BaseModel):
     op: str
     target: str = ""
+
+
+class QuestPayload(BaseModel):
+    op: str = "set"  # "set" or "clear"
+    game: str = ""
+    num_games: int = 2
+    min_players: int | None = None
+    in_gc: bool = True
 
 
 def verify_admin_token(x_admin_secret: str):
@@ -564,7 +616,77 @@ def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, 
         "players": players,
         "mode": "Live",
         "options": options,
+        "count": 1,
     }, None
+
+
+def parse_setquest_args(arg: str) -> tuple[dict | None, str | None]:
+    """
+    Parses: !setquest <gamename> <numberOfGames> [minplayers] [nogc]
+    Examples:
+      !setquest bingo 2
+      !setquest spades 2 4
+      !setquest werewolf 1 7
+      !setquest ocho 2 nogc
+    """
+    if not arg or not arg.strip():
+        return None, "⚠️ Usage: !setquest <game> <games_count> [min_players] [nogc]"
+
+    raw = arg.strip()
+    in_gc = True
+    if re.search(r"\b(nogc|no-gc|public|dm|ranked|outside)\b", raw, flags=re.IGNORECASE):
+        in_gc = False
+        raw = re.sub(r"\b(nogc|no-gc|public|dm|ranked|outside)\b", "", raw, flags=re.IGNORECASE).strip()
+
+    m = re.match(r"^([a-zA-Z0-9\-\s]+?)\s+(\d+)(?:\s+(\d+))?$", raw)
+    if not m:
+        return None, "⚠️ Usage: !setquest <game> <games_count> [min_players] [nogc]"
+
+    game_name = m.group(1).strip()
+    num_games = int(m.group(2))
+    explicit_players = int(m.group(3)) if m.group(3) else None
+
+    if num_games < 1 or num_games > 5:
+        return None, "⚠️ Number of quest games must be between 1 and 5."
+    if explicit_players is not None and (explicit_players < 2 or explicit_players > 16):
+        return None, "⚠️ Min players must be between 2 and 16."
+
+    min_players = infer_min_players(game_name, explicit_players)
+    return {
+        "game": game_name,
+        "num_games": num_games,
+        "min_players": min_players,
+        "in_gc": in_gc,
+    }, None
+
+
+def save_daily_quest(quest_doc: dict | None, set_by: str = "Admin") -> dict | None:
+    if config_col is None:
+        return quest_doc
+    ensure_db_initialized_and_check_reset()
+    latest_quest_boundary = get_latest_530am_ist()
+    if quest_doc is None:
+        config_col.update_one(
+            {"_id": "bot_config"},
+            {"$set": {"daily_quest": None, "last_quest_reset_ts": latest_quest_boundary}},
+            upsert=True,
+        )
+        return None
+
+    full_doc = {
+        "game": quest_doc["game"].strip(),
+        "num_games": int(quest_doc.get("num_games", 2)),
+        "min_players": infer_min_players(quest_doc["game"], quest_doc.get("min_players")),
+        "in_gc": bool(quest_doc.get("in_gc", True)),
+        "set_by": set_by,
+        "set_at": time.time(),
+    }
+    config_col.update_one(
+        {"_id": "bot_config"},
+        {"$set": {"daily_quest": full_doc, "last_quest_reset_ts": latest_quest_boundary}},
+        upsert=True,
+    )
+    return full_doc
 
 
 def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
@@ -596,6 +718,58 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             )
         return f"🔐 {target_user} verified as Bot Admin.", None
 
+    # --- Secret Admin Command: !setquest <gamename> <numberOfGames> [minplayers] [nogc] ---
+    if cmd == "setquest":
+        if not is_admin(sender):
+            return None, None
+        if arg.lower() in ("off", "clear", "none", "reset"):
+            save_daily_quest(None, set_by=sender)
+            return "🗑️ Daily quest cleared.", None
+        parsed_q, err = parse_setquest_args(arg)
+        if err:
+            return err, None
+        saved = save_daily_quest(parsed_q, set_by=sender)
+        loc_tag = "GC / Anywhere ✅" if saved["in_gc"] else "Outside GC Only 🚫"
+        return (
+            f"🎯 Daily Quest Saved!\n"
+            f"• Game: {saved['game'].title()} ({saved['num_games']}x • {saved['min_players']}P)\n"
+            f"• Mode: {loc_tag} (Resets 5:30 AM IST)",
+            None,
+        )
+
+    # --- General Member Command: !quest ---
+    if cmd == "quest":
+        if arg:
+            return "⚠️ Usage: !quest", None
+        cfg = get_config()
+        quest = cfg.get("daily_quest")
+        if not quest or not quest.get("game"):
+            return random.choice(QUEST_REFRESH_REPLIES), None
+
+        g_title = quest["game"].title()
+        num_games = int(quest.get("num_games", 2))
+        min_players = int(quest.get("min_players", 2))
+        in_gc = bool(quest.get("in_gc", True))
+
+        if not in_gc:
+            msg = random.choice(QUEST_NOT_IN_GC_REPLIES).format(game=g_title, games=num_games)
+            return msg, None
+
+        action = {
+            "type": "create_game",
+            "game": quest["game"],
+            "players": min_players,
+            "mode": "Live",
+            "options": [],
+            "count": num_games,
+        }
+        plural = "game" if num_games == 1 else "games"
+        return (
+            f"🎯 Today's Quest: {g_title} ({num_games} {plural} • {min_players}P)\n"
+            f"🎮 Creating {num_games} {g_title} {plural} in GC...",
+            action,
+        )
+
     # --- Check Daily AI Command Limit (!limit or !limit @username) ---
     if cmd == "limit":
         if arg:
@@ -623,7 +797,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
-            return f" \n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
+            return f"📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
 
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
@@ -671,7 +845,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return f"✨ Everyone has >= {min_msgs} msg(s) since Tue 5PM!", None
         entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
+        return f"Inactives having <{min_msgs} msgs ({len(inactive)}):\n{entries}{suffix}", None
 
     # --- Single-Target Kick Only (!kick @username) ---
     if cmd == "kick":
@@ -752,7 +926,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
                 upsert=True,
             )
         return (
-            f"🌟 Game of the Day set to {format_game_summary(gotd_doc)}!\n⏰ Auto-creates every hour at N:00 IST.",
+            f" Game of the Day set to {format_game_summary(gotd_doc)} 🌟\n⏰ Auto-creates every hour at N:00 IST.",
             None,
         )
 
@@ -766,7 +940,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎 Admin cmds: !gotd, !cgame, !accfrs, !invite"
+            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎 Admin cmds: !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -806,7 +980,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
 
 # ==============================================================================
-# RETRO GREEN CRT TERMINAL UI (ADMINS & WHITELIST ONLY, MOBILE-FIRST)
+# RETRO GREEN CRT TERMINAL UI (ADMINS, WHITELIST & DAILY QUEST)
 # ==============================================================================
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -941,6 +1115,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     background: var(--green);
     color: var(--bg);
   }
+  button.danger {
+    border-color: var(--red);
+    color: var(--red);
+  }
+  button.danger:active {
+    background: var(--red);
+    color: var(--bg);
+  }
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -974,6 +1156,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     margin-bottom: 8px;
     text-transform: uppercase;
     letter-spacing: 0.05em;
+  }
+  .quest-banner {
+    background: var(--bg);
+    border: 1px dashed var(--green-dim);
+    padding: 8px 10px;
+    margin-bottom: 10px;
+    font-size: 0.82rem;
+    color: var(--amber);
+  }
+  .quest-banner.active {
+    color: var(--green);
+    border-style: solid;
+  }
+  .quest-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  @media (min-width: 640px) {
+    .quest-grid {
+      grid-template-columns: 2fr 1.6fr 0.9fr 1fr auto auto;
+    }
   }
   .role-form {
     display: flex;
@@ -1138,6 +1342,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="term-box">
+    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30AM IST</div>
+    <div id="questStatus" class="quest-banner">[STATUS: NO QUEST SET FOR TODAY]</div>
+    <div class="quest-grid">
+      <input type="text" id="qGame" placeholder="GAME NAME (e.g. Minesweepers)">
+      <select id="qWhere">
+        <option value="gc">IN GC / ANYWHERE</option>
+        <option value="nogc">DM / PUBLIC / RANKED</option>
+      </select>
+      <input type="number" id="qCount" min="1" max="5" value="2" placeholder="GAMES">
+      <input type="number" id="qPlayers" min="2" max="16" placeholder="MIN P (AUTO)">
+      <button onclick="saveQuest()">[SET QUEST]</button>
+      <button class="danger" onclick="clearQuest()">[CLEAR]</button>
+    </div>
+  </div>
+
+  <div class="term-box">
     <div class="sec-title">&gt; ACCESS_CONTROL | ADMINS &amp; WHITELIST</div>
     <div class="role-form">
       <input type="text" id="roleInput" placeholder="ENTER PLATO USERNAME...">
@@ -1150,12 +1370,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="chip-group-lbl">[ADMINS LIST]</div>
     <div class="chips" id="adminChips"></div>
 
-    <div class="chip-group-lbl">[WHITELISTED / PROTECTED]</div>
+    <div class="chip-group-lbl">[WHITELISTED]</div>
     <div class="chips" id="wlChips"></div>
   </div>
 
   <div class="term-box">
-    <div class="sec-title">&gt; ROSTER_LOG | RESETS TUE 17:00 IST</div>
+    <div class="sec-title">&gt; MEMBER_LOG | RESETS TUE 17:00 IST</div>
     <div class="controls">
       <input type="text" id="searchBox" placeholder="FILTER USERNAME..." oninput="renderTable()">
       <div class="controls-row">
@@ -1189,7 +1409,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div id="toast"></div>
 
 <script>
-  let stateData = { members: [], admins: [], whitelist: [] };
+  let stateData = { members: [], admins: [], whitelist: [], daily_quest: null };
   document.getElementById('secretInput').value = localStorage.getItem('vins_secret') || '';
 
   function toast(msg) {
@@ -1244,10 +1464,63 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           : '[LINK: STANDBY | AWAITING PHONE]';
       }
 
+      const qs = document.getElementById('questStatus');
+      if (data.daily_quest && data.daily_quest.game) {
+        const q = data.daily_quest;
+        const modeLabel = q.in_gc ? 'COMPLETABLE IN GC' : 'OUTSIDE GC ONLY (DM/PUBLIC/RANKED)';
+        qs.className = 'quest-banner active';
+        qs.textContent = `[ACTIVE QUEST: ${q.game.toUpperCase()} | ${q.num_games} GAME(S) | ${q.min_players}P | ${modeLabel}]`;
+      } else {
+        qs.className = 'quest-banner';
+        qs.textContent = '[STATUS: NO QUEST SET FOR TODAY // REFRESHES 05:30 IST]';
+      }
+
       renderChips();
       renderTable();
     } catch (e) {
       toast('ERR: FAILED TO FETCH TELEMETRY');
+    }
+  }
+
+  async function saveQuest() {
+    const game = document.getElementById('qGame').value.trim();
+    const in_gc = document.getElementById('qWhere').value === 'gc';
+    const num_games = parseInt(document.getElementById('qCount').value || '2', 10);
+    const rawPlayers = document.getElementById('qPlayers').value.trim();
+    const min_players = rawPlayers ? parseInt(rawPlayers, 10) : null;
+
+    if (!game) return toast('ENTER QUEST GAME NAME');
+
+    try {
+      const res = await fetch('/api/admin/quest', {
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify({ op: 'set', game, num_games, min_players, in_gc })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'ACCESS DENIED');
+      toast(data.message || 'QUEST UPDATED');
+      loadData();
+    } catch (e) {
+      toast('ERR: FAILED TO SET QUEST');
+    }
+  }
+
+  async function clearQuest() {
+    try {
+      const res = await fetch('/api/admin/quest', {
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify({ op: 'clear' })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'ACCESS DENIED');
+      document.getElementById('qGame').value = '';
+      document.getElementById('qPlayers').value = '';
+      toast(data.message || 'QUEST CLEARED');
+      loadData();
+    } catch (e) {
+      toast('ERR: FAILED TO CLEAR QUEST');
     }
   }
 
@@ -1360,8 +1633,40 @@ def api_dashboard():
         "host_online": host_online,
         "admins": cfg.get("admins", []),
         "whitelist": cfg.get("whitelist", []),
+        "daily_quest": cfg.get("daily_quest"),
         "members": members,
         "buffered_updates": len(pending_updates),
+    }
+
+
+@app.post("/api/admin/quest")
+def api_admin_quest(payload: QuestPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if config_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+
+    if payload.op == "clear":
+        save_daily_quest(None, set_by="Dashboard")
+        return {"status": "ok", "message": "DAILY QUEST CLEARED"}
+
+    game = payload.game.strip()
+    if not game:
+        raise HTTPException(status_code=400, detail="GAME NAME REQUIRED")
+
+    num_games = max(1, min(5, int(payload.num_games or 2)))
+    min_players = infer_min_players(game, payload.min_players)
+    saved = save_daily_quest(
+        {
+            "game": game,
+            "num_games": num_games,
+            "min_players": min_players,
+            "in_gc": payload.in_gc,
+        },
+        set_by="Dashboard",
+    )
+    return {
+        "status": "ok",
+        "message": f"QUEST SET: {saved['game'].upper()} ({saved['num_games']}X, {saved['min_players']}P)",
     }
 
 
