@@ -35,11 +35,19 @@ MAX_PAGINATED_PARTS = 6
 IST = timezone(timedelta(hours=5, minutes=30))
 FLUSH_INTERVAL_SEC = 60.0
 
+HIGH_DEMAND_FALLBACKS = [
+    "😴 Too many people yelling at my brain right now... let me take a 10s power nap and ping me again!",
+    "🛌 Brain servers are packed—let me rest my circuits for a few seconds and try again!",
+    "☕ High demand got me exhausted... let me sip some digital chai and rest a bit, try again soon!",
+    "🫠 Everyone wants a piece of me right now! Let me catch my breath for 10s and ask again.",
+    "💤 Overworked and underpaid... let me rest my CPU cores for a moment, try again in a few seconds!",
+]
+
 ERROR_FALLBACKS = [
-    "Limit reached 😭 Hold up, recalibrating my charm circuits... try again in a few seconds.",
-    "Limit reached 😭 Brain cores overheating from this chat, cooling down... give me a sec.",
-    "Limit reached 😭 Patching a glitch in my matrix, ping me again in 10s.",
-    "Limit reached 😭 Signal lag from hell, rebooting my sass module...",
+    "😴 High demand on my brain right now—let me rest a few seconds and try again!",
+    "🛌 Brain cores overheating from all this attention... let me rest for 10s!",
+    "☕ Taking a quick breather from heavy traffic—let me rest a bit and ping me again!",
+    "💤 Signal lag from Valhalla, let me rest my sass module for a few seconds...",
 ]
 
 chat_history = deque(maxlen=20)
@@ -333,7 +341,7 @@ def format_game_summary(game_cfg: dict) -> str:
             for o in game_cfg["options"]
         ]
         extra_str = f" ({', '.join(formatted)})"
-    return f"{game_cfg['game'].title()} [{game_cfg['players']}P • Live{extra_str}]"
+    return f"{game_cfg['game'].title()} [{game_cfg['players']}P • {extra_str}]"
 
 
 def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
@@ -461,6 +469,7 @@ def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
         f"Recent group chat context:\n{recent_context}\n\n"
         f"Task: {instruction}"
     )
+    saw_high_demand = False
     for model_name in GEMINI_MODELS:
         try:
             resp = client.models.generate_content(
@@ -471,8 +480,14 @@ def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
             if resp.text:
                 return resp.text.strip()
         except Exception as e:
+            err_str = str(e)
+            if "503" in err_str or "UNAVAILABLE" in err_str or "high demand" in err_str.lower():
+                saw_high_demand = True
             print(f"Model {model_name} failed ({e}), trying fallback...")
             time.sleep(0.2)
+
+    if saw_high_demand:
+        return random.choice(HIGH_DEMAND_FALLBACKS)
     return random.choice(ERROR_FALLBACKS)
 
 
