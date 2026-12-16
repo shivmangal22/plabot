@@ -643,6 +643,24 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "kick", "targets": [target]},
         )
 
+    # --- Admin-Only Accept All Friend Requests (!accfrs) ---
+    if cmd == "accfrs":
+        if not is_admin(sender):
+            return "Only admins can trigger !accfrs.", None
+        return (
+            "🤝 Accepting all pending friend requests...",
+            {"type": "accept_friend_requests"},
+        )
+
+    # --- Admin-Only Invite All Friends to GC (!invite) ---
+    if cmd == "invite":
+        if not is_admin(sender):
+            return "Only admins can trigger !invite.", None
+        return (
+            "📨 Inviting all friends into the GC...",
+            {"type": "invite_all_members"},
+        )
+
     if cmd == "cgame":
         if not is_admin(sender):
             return "Only admins can create games with !cgame.", None
@@ -699,8 +717,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
     if cmd == "help":
         return (
-            "🤖 Commands:\n"
-            "!limit, !gotd, !cgame, !ai, !roast, !ship, !rizzcheck, !top, !stats"
+            " Commands: "
+            "!limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎 Admin cmds: !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
