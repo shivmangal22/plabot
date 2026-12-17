@@ -25,14 +25,10 @@ PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-# Per-user daily Gemini AI command limit (resets at 1:30 PM IST / midnight PT)
-DAILY_AI_LIMIT = 40
-
-# Per-user daily !quest command limit (resets at 5:30 AM IST)
-DAILY_QUEST_USER_LIMIT = 4
-
-# Global cooldown between !quest runs (90s so the previous quest finishes resigning first)
-QUEST_GLOBAL_COOLDOWN_SEC = 90.0
+# Default limits (can be overridden live from the Admin Dashboard via MongoDB)
+DEFAULT_DAILY_AI_LIMIT = 40
+DEFAULT_DAILY_QUEST_USER_LIMIT = 4
+DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC = 90.0
 
 MAX_MSG_CHARS = 250
 MAX_LINE_BREAKS = 3
@@ -53,7 +49,7 @@ ERROR_FALLBACKS = [
     "😴 High demand on my brain right now—let me rest a few seconds and try again!",
     "🛌 Brain cores overheating from all this attention... let me rest for 10s!",
     "☕ Taking a quick breather from heavy traffic—let me rest a bit and ping me again!",
-    "💤 Signal lag from Valhalla, let me rest my sass module for a few seconds...",
+    "💤 Signal lag from hell, let me rest my sass module for a few seconds...",
 ]
 
 QUEST_REFRESH_REPLIES = [
@@ -74,7 +70,6 @@ QUEST_COOLDOWN_REPLIES = [
     "😅 Easy there! Previous quest is still in progress—give me {secs}s to resign and cool down.",
 ]
 
-# Default minimum players for multi-player minimum games when omitted
 GAME_MIN_PLAYERS_DEFAULTS = {
     "Rock Cards": 3,
     "werewolf": 7,
@@ -84,8 +79,12 @@ chat_history = deque(maxlen=20)
 recently_triggered = {}
 COOLDOWN_SEC = 10.0
 
-active_host = {"device_id": None, "last_seen": 0.0}
+active_host = {"device_id": None, "last_seen": 0.0, "status": "Idle"}
 HOST_TIMEOUT_SEC = 12.0
+
+# --- Dashboard Action Queue (picked up by client.py via /poll_actions or /event) ---
+action_queue_lock = threading.Lock()
+dashboard_action_queue: deque[dict] = deque(maxlen=30)
 
 # --- MongoDB Setup ---
 mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
@@ -112,6 +111,26 @@ quest_usage_lock = threading.Lock()
 quest_usage_cache: dict[str, tuple[str, int]] = {}
 
 
+def enqueue_dashboard_action(action: dict):
+    with action_queue_lock:
+        dashboard_action_queue.append(action)
+
+
+def pop_dashboard_action() -> dict | None:
+    with action_queue_lock:
+        if dashboard_action_queue:
+            return dashboard_action_queue.popleft()
+    return None
+
+
+def get_pending_actions_summary() -> list[str]:
+    with action_queue_lock:
+        return [
+            f"{a.get('type')}{': ' + a['targets'][0] if a.get('targets') else ': ' + a.get('game', '') if a.get('game') else ''}"
+            for a in dashboard_action_queue
+        ]
+
+
 def infer_min_players(game_name: str, explicit_players: int | None = None) -> int:
     if explicit_players is not None and explicit_players >= 2:
         return explicit_players
@@ -122,15 +141,23 @@ def infer_min_players(game_name: str, explicit_players: int | None = None) -> in
     return 2
 
 
+def get_runtime_limits(cfg: dict | None = None) -> tuple[int, int, float, bool]:
+    if cfg is None:
+        cfg = get_config()
+    ai_lim = int(cfg.get("daily_ai_limit", DEFAULT_DAILY_AI_LIMIT))
+    q_lim = int(cfg.get("daily_quest_user_limit", DEFAULT_DAILY_QUEST_USER_LIMIT))
+    q_cd = float(cfg.get("quest_global_cooldown_sec", DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC))
+    maintenance = bool(cfg.get("maintenance_mode", False))
+    return ai_lim, q_lim, q_cd, maintenance
+
+
 def get_ai_quota_day_key() -> str:
-    """Returns current Gemini quota day key (resets daily at 13:30 IST / 00:00 PT)."""
     now_ist = datetime.now(IST)
     shifted = now_ist - timedelta(hours=13, minutes=30)
     return shifted.strftime("%Y-%m-%d")
 
 
 def get_quest_day_key() -> str:
-    """Returns current daily quest day key (resets daily at 05:30 IST)."""
     now_ist = datetime.now(IST)
     shifted = now_ist - timedelta(hours=5, minutes=30)
     return shifted.strftime("%Y-%m-%d")
@@ -156,13 +183,14 @@ def get_user_ai_usage(username: str) -> int:
     return used
 
 
-def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
+def check_and_consume_ai_limit(username: str) -> tuple[bool, int, int]:
+    ai_limit, _, _, _ = get_runtime_limits()
     key = username.lower().strip()
     day_key = get_ai_quota_day_key()
     current_used = get_user_ai_usage(username)
 
-    if current_used >= DAILY_AI_LIMIT:
-        return False, current_used
+    if current_used >= ai_limit:
+        return False, current_used, ai_limit
 
     new_used = current_used + 1
     with ai_usage_lock:
@@ -177,6 +205,7 @@ def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
                         "username": username,
                         "ai_day_key": day_key,
                         "ai_daily_used": new_used,
+                        "in_gc": True,
                     },
                     "$setOnInsert": {
                         "weekly_msgs": 0,
@@ -189,7 +218,7 @@ def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
         except Exception as e:
             print("AI limit MongoDB update error:", e)
 
-    return True, new_used
+    return True, new_used, ai_limit
 
 
 def get_user_quest_usage(username: str) -> int:
@@ -212,13 +241,14 @@ def get_user_quest_usage(username: str) -> int:
     return used
 
 
-def check_and_consume_quest_limit(username: str) -> tuple[bool, int]:
+def check_and_consume_quest_limit(username: str) -> tuple[bool, int, int]:
+    _, q_limit, _, _ = get_runtime_limits()
     key = username.lower().strip()
     day_key = get_quest_day_key()
     current_used = get_user_quest_usage(username)
 
-    if current_used >= DAILY_QUEST_USER_LIMIT:
-        return False, current_used
+    if current_used >= q_limit:
+        return False, current_used, q_limit
 
     new_used = current_used + 1
     with quest_usage_lock:
@@ -233,6 +263,7 @@ def check_and_consume_quest_limit(username: str) -> tuple[bool, int]:
                         "username": username,
                         "quest_day_key": day_key,
                         "quest_daily_used": new_used,
+                        "in_gc": True,
                     },
                     "$setOnInsert": {
                         "weekly_msgs": 0,
@@ -245,7 +276,7 @@ def check_and_consume_quest_limit(username: str) -> tuple[bool, int]:
         except Exception as e:
             print("Quest limit MongoDB update error:", e)
 
-    return True, new_used
+    return True, new_used, q_limit
 
 
 def paginate_reply(raw_text: str) -> list[str]:
@@ -351,10 +382,16 @@ def ensure_db_initialized_and_check_reset():
             "whitelist": DEFAULT_ADMINS.copy(),
             "last_reset_ts": latest_reset_boundary,
             "last_member_sync_date": "",
+            "last_member_sync_ts": 0.0,
+            "last_member_sync_stats": {"scanned": 0, "added": 0, "removed": 0},
             "gotd": None,
             "last_gotd_hour_key": "",
             "daily_quest": None,
             "last_quest_reset_ts": latest_quest_boundary,
+            "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
+            "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
+            "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+            "maintenance_mode": False,
         })
         return
 
@@ -395,7 +432,7 @@ def flush_activity_buffer(force: bool = False):
             UpdateOne(
                 {"_id": key},
                 {
-                    "$set": {"username": data["username"], "last_seen": data["last_seen"]},
+                    "$set": {"username": data["username"], "last_seen": data["last_seen"], "in_gc": True},
                     "$inc": {"weekly_msgs": data["count"], "total_msgs": data["count"]},
                 },
                 upsert=True,
@@ -503,18 +540,30 @@ def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
         "resign_after": False,
     }
     hour_label = now_ist.strftime("%I:00 %p IST").lstrip("0")
-    msg = f" ⏰ {hour_label}\n🎮 Creating Hourly game!\n{format_game_summary(action)}"
+    msg = f" ⏰ {hour_label}\nCreating Hourly game! 🎮\n{format_game_summary(action)}"
     return msg, action
 
 
 def get_config() -> dict:
     if config_col is None:
-        return {"admins": DEFAULT_ADMINS, "whitelist": DEFAULT_ADMINS, "daily_quest": None}
+        return {
+            "admins": DEFAULT_ADMINS,
+            "whitelist": DEFAULT_ADMINS,
+            "daily_quest": None,
+            "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
+            "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
+            "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+            "maintenance_mode": False,
+        }
     ensure_db_initialized_and_check_reset()
     return config_col.find_one({"_id": "bot_config"}) or {
         "admins": DEFAULT_ADMINS,
         "whitelist": DEFAULT_ADMINS,
         "daily_quest": None,
+        "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
+        "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
+        "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+        "maintenance_mode": False,
     }
 
 
@@ -547,7 +596,8 @@ def get_inactive_users(min_msgs: int = 1) -> list[tuple[str, int, float]]:
 
     now = time.time()
     inactive = []
-    for doc in members_col.find({"weekly_msgs": {"$lt": min_msgs}}):
+    # Only include members who are currently in the GC (in_gc != False)
+    for doc in members_col.find({"weekly_msgs": {"$lt": min_msgs}, "in_gc": {"$ne": False}}):
         uname = doc.get("username", doc["_id"])
         if uname.lower() in protected:
             continue
@@ -569,6 +619,7 @@ class ChatEvent(BaseModel):
 class MemberSyncPayload(BaseModel):
     device_id: str
     members: list[str]
+    is_complete: bool = True
 
 
 class RoleOpPayload(BaseModel):
@@ -584,6 +635,33 @@ class QuestPayload(BaseModel):
     in_gc: bool = True
 
 
+class GotdPayload(BaseModel):
+    op: str = "set"
+    raw_args: str = ""
+
+
+class SettingsPayload(BaseModel):
+    daily_ai_limit: int = DEFAULT_DAILY_AI_LIMIT
+    daily_quest_user_limit: int = DEFAULT_DAILY_QUEST_USER_LIMIT
+    quest_global_cooldown_sec: float = DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC
+    maintenance_mode: bool = False
+
+
+class AdminActionPayload(BaseModel):
+    type: str  # "kick", "sync_members", "accept_friend_requests", "invite_all_members", "create_game", "announce"
+    target: str = ""
+    message: str = ""
+    game: str = ""
+    players: int = 4
+    options: str = ""
+
+
+class ResetLimitsPayload(BaseModel):
+    scope: str = "user"  # "user" or "all"
+    target: str = ""
+    kind: str = "both"  # "ai", "quest", or "both"
+
+
 def is_on_cooldown(text: str) -> bool:
     now = time.time()
     for k in [k for k, ts in recently_triggered.items() if now - ts > COOLDOWN_SEC]:
@@ -596,9 +674,9 @@ def is_on_cooldown(text: str) -> bool:
 
 
 def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
-    allowed, used = check_and_consume_ai_limit(sender)
+    allowed, used, ai_limit = check_and_consume_ai_limit(sender)
     if not allowed:
-        return f" Congratulations🎉\n🚫 Daily max AI limit ({DAILY_AI_LIMIT}/{DAILY_AI_LIMIT}) reached for you!\nResets at 1:30 PM IST."
+        return f" Congratulations🎉\n🚫 Daily max AI limit ({ai_limit}/{ai_limit}) reached for you!\nResets at 1:30 PM IST."
 
     recent_context = "\n".join(chat_history)
     prompt = (
@@ -771,8 +849,12 @@ def save_daily_quest(quest_doc: dict | None, set_by: str = "Admin") -> dict | No
 def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     global last_quest_run_ts
     lower = text.lower()
+    cfg = get_config()
+    ai_limit, q_limit, q_cooldown, maintenance = get_runtime_limits(cfg)
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
+        if maintenance and not is_admin(sender):
+            return " 🛠️ Bot is currently in maintenance mode—check back soon!", None
         return ask_gemini(sender, f"Reply directly to {sender} who tagged you in chat: '{text}'"), None
 
     if not text.startswith(PREFIX):
@@ -798,6 +880,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             )
         return f"🔐 {target_user} verified as Bot Admin.", None
 
+    if maintenance and not is_admin(sender):
+        return "🛠️ Maintenance mode is active. Public commands are temporarily paused!", None
+
     if cmd == "setquest":
         if not is_admin(sender):
             return None, None
@@ -819,7 +904,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "quest":
         if arg:
             return "⚠️ Usage: !quest", None
-        cfg = get_config()
         quest = cfg.get("daily_quest")
         if not quest or not quest.get("game"):
             return random.choice(QUEST_REFRESH_REPLIES), None
@@ -834,14 +918,14 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return msg, None
 
         elapsed = time.time() - last_quest_run_ts
-        if last_quest_run_ts > 0 and elapsed < QUEST_GLOBAL_COOLDOWN_SEC:
-            remaining_secs = int(QUEST_GLOBAL_COOLDOWN_SEC - elapsed) + 1
+        if last_quest_run_ts > 0 and elapsed < q_cooldown:
+            remaining_secs = int(q_cooldown - elapsed) + 1
             return random.choice(QUEST_COOLDOWN_REPLIES).format(secs=remaining_secs), None
 
-        allowed, used_count = check_and_consume_quest_limit(sender)
+        allowed, used_count, cur_q_limit = check_and_consume_quest_limit(sender)
         if not allowed:
             return (
-                f"🚫 Stop farming wins, {sender}! You've reached your daily !quest limit ({DAILY_QUEST_USER_LIMIT}/{DAILY_QUEST_USER_LIMIT}).\n\n"
+                f"🚫 Stop farming wins, {sender}! You've reached your daily !quest limit ({cur_q_limit}/{cur_q_limit}).\n\n"
                 f"• Resets at 5:30AM IST.",
                 None,
             )
@@ -859,7 +943,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         plural = "game" if num_games == 1 else "games"
         return (
             f"🎯 Today's Quest\n{g_title} ({num_games} {plural} • {min_players}P)\n"
-            f"🎮 Creating {num_games} {g_title} {plural} • [{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
+            f"🎮 Creating {num_games} {g_title} {plural} • [{used_count}/{cur_q_limit} used]",
             action,
         )
 
@@ -871,9 +955,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         else:
             target = sender
         used = get_user_ai_usage(target)
-        remaining = max(0, DAILY_AI_LIMIT - used)
+        remaining = max(0, ai_limit - used)
         return (
-            f" AI Limit for {target} ⚡\nUsed: {used}/{DAILY_AI_LIMIT} • Remaining: {remaining}\n• Resets daily at 1:30PM IST",
+            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n» Resets daily at 1:30PM IST",
             None,
         )
 
@@ -888,9 +972,10 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
-            return f"  {doc['username']} 📊\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
+            status = " (Removed)" if doc.get("in_gc") is False else ""
+            return f"  {doc['username']}{status} 📊\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
 
-        top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
+        top_docs = list(members_col.find({"in_gc": {"$ne": False}}).sort("weekly_msgs", -1).limit(10))
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = " ♨︎ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
@@ -899,7 +984,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd == "admins":
         if arg:
             return "⚠️ Usage: !admins", None
-        cfg = get_config()
         return f"👑 Bot Admins:\n{', '.join(cfg.get('admins', []))}", None
 
     if cmd == "syncmembers":
@@ -907,12 +991,11 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "Only admins can trigger a full GC member sync.", None
         if arg:
             return "⚠️ Usage: !syncmembers", None
-        return "🔄 Scanning Group Details to sync new members into List...", {"type": "sync_members"}
+        return "🔄 Scanning Group Details (up to 500 members) to sync & mark removed users...", {"type": "sync_members"}
 
     if cmd == "whitelist":
         if not is_admin(sender):
             return "Admins only for whitelist changes.", None
-        cfg = get_config()
         if not arg:
             return f"🛡️ Whitelisted:\n{', '.join(cfg.get('whitelist', []))}", None
         target = parse_single_username(arg)
@@ -933,17 +1016,17 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         min_msgs = int(arg) if arg.isdigit() else 1
         inactive = get_inactive_users(min_msgs=min_msgs)
         if not inactive:
-            return f"✨ Everyone has >= {min_msgs} msg(s) since Tue 5PM!", None
+            return f"✨ Everyone currently in GC has >= {min_msgs} msg(s) since Tue 5PM!", None
         entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
+        return f"Inactive <{min_msgs} msg ({len(inactive)} in GC):\n{entries}{suffix}", None
 
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
         target = parse_single_username(arg) if arg else None
         if not target:
-            return "⚠️ Kick a single person at a time.\nUsage: !kick @username", None
+            return "⚠️ Kick a single person at a time.\n\nUsage: !kick @username", None
         return (
             f"👋 Removing {target} from the GC...",
             {"type": "kick", "targets": [target]},
@@ -965,7 +1048,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if arg:
             return "⚠️ Usage: !invite", None
         return (
-            " Inviting all friends into the GC 📨...",
+            " Inviting all friends into the GC 📨",
             {"type": "invite_all_members"},
         )
 
@@ -981,7 +1064,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         )
 
     if cmd == "gotd":
-        cfg = get_config()
         if not arg:
             gotd = cfg.get("gotd")
             if not gotd:
@@ -1028,7 +1110,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: !gotd, !cgame, !accfrs, !invite"
+            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: *!gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -1068,7 +1150,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
 
 # ==============================================================================
-# READABLE, SECURED, MOBILE-FIRST DASHBOARD WITH NAVIGATION BAR
+# MODERN, READABLE, SECURED ADMIN COMMAND CENTER UI
 # ==============================================================================
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -1076,14 +1158,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-<title>Vinland AI • Dashboard</title>
+<title>Vinland AI • Command Center</title>
 <style>
   :root {
     --bg: #0b120e;
     --surface: #121c17;
     --surface-2: #192620;
+    --surface-3: #203129;
     --border: #283c32;
-    --border-strong: #395748;
+    --border-strong: #3c5c4c;
     --text: #eef6f0;
     --text-muted: #9eb3a6;
     --accent: #34d399;
@@ -1092,7 +1175,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --amber-dim: rgba(251, 191, 36, 0.14);
     --red: #f87171;
     --red-dim: rgba(248, 113, 113, 0.14);
-    --radius: 10px;
+    --radius: 12px;
   }
   * {
     box-sizing: border-box;
@@ -1107,20 +1190,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     font-size: 14px;
     line-height: 1.5;
   }
-  .mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
-  /* Sticky Top Navigation Bar */
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
   .navbar {
     position: sticky;
     top: 0;
     z-index: 100;
     background: rgba(11, 18, 14, 0.94);
-    backdrop-filter: blur(8px);
+    backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
   }
   .nav-inner {
-    max-width: 980px;
+    max-width: 1040px;
     margin: 0 auto;
     padding: 12px 16px;
     display: flex;
@@ -1129,58 +1209,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     justify-content: space-between;
     gap: 10px;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
+  .brand { display: flex; align-items: center; gap: 10px; }
   .brand-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
+    width: 10px; height: 10px; border-radius: 50%;
     background: var(--accent);
     box-shadow: 0 0 10px rgba(52, 211, 153, 0.7);
   }
-  .brand-title {
-    font-size: 1rem;
-    font-weight: 700;
-    letter-spacing: 0.02em;
-    color: var(--text);
-  }
-  .brand-sub {
-    font-size: 0.75rem;
-    color: var(--text-muted);
-  }
-  .nav-links {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
+  .brand-title { font-size: 1rem; font-weight: 700; color: var(--text); }
+  .brand-sub { font-size: 0.75rem; color: var(--text-muted); }
+  .nav-links { display: flex; gap: 6px; flex-wrap: wrap; }
   .nav-btn {
-    background: transparent;
-    color: var(--text-muted);
-    border: 1px solid transparent;
-    padding: 7px 12px;
-    border-radius: 8px;
-    font-size: 0.84rem;
-    font-weight: 600;
-    cursor: pointer;
-    transition: 0.15s ease;
+    background: transparent; color: var(--text-muted);
+    border: 1px solid transparent; padding: 7px 12px;
+    border-radius: 8px; font-size: 0.84rem; font-weight: 600;
+    cursor: pointer; transition: 0.15s ease;
   }
-  .nav-btn:hover {
-    color: var(--text);
-    background: var(--surface-2);
-  }
-  .nav-btn.active {
-    color: #062116;
-    background: var(--accent);
-    border-color: var(--accent);
-  }
-  .wrap {
-    max-width: 980px;
-    margin: 0 auto;
-    padding: 16px;
-  }
+  .nav-btn:hover { color: var(--text); background: var(--surface-2); }
+  .nav-btn.active { color: #062116; background: var(--accent); border-color: var(--accent); }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 16px; }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1189,96 +1235,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     margin-bottom: 16px;
   }
   .card-header {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 12px;
+    display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: center; gap: 10px; margin-bottom: 12px;
   }
-  .card-title {
-    font-size: 0.96rem;
-    font-weight: 700;
-    color: var(--text);
-  }
-  .card-sub {
-    font-size: 0.78rem;
-    color: var(--text-muted);
-  }
+  .card-title { font-size: 0.96rem; font-weight: 700; color: var(--text); }
+  .card-sub { font-size: 0.78rem; color: var(--text-muted); }
   .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
-    margin-bottom: 16px;
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 16px;
   }
-  @media (min-width: 640px) {
-    .kpi-grid { grid-template-columns: repeat(4, 1fr); }
-  }
+  @media (min-width: 640px) { .kpi-grid { grid-template-columns: repeat(4, 1fr); } }
   .kpi {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 14px;
   }
   .kpi-lbl {
-    font-size: 0.74rem;
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 0.72rem; font-weight: 600; color: var(--text-muted);
+    text-transform: uppercase; letter-spacing: 0.04em;
   }
-  .kpi-val {
-    font-size: 1.5rem;
-    font-weight: 700;
-    color: var(--text);
-    margin-top: 4px;
+  .kpi-val { font-size: 1.5rem; font-weight: 700; color: var(--text); margin-top: 4px; }
+  input, select, textarea {
+    background: var(--bg); border: 1px solid var(--border-strong); color: var(--text);
+    padding: 10px 12px; font-size: 0.88rem; border-radius: 8px; outline: none;
   }
-  input, select {
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 10px 12px;
-    font-size: 0.88rem;
-    border-radius: 8px;
-    outline: none;
-  }
-  input::placeholder { color: #6e8578; }
-  input:focus, select:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px var(--accent-dim);
+  input::placeholder, textarea::placeholder { color: #6e8578; }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim);
   }
   .btn {
-    background: var(--accent);
-    color: #062116;
-    border: 1px solid var(--accent);
-    padding: 10px 14px;
-    border-radius: 8px;
-    font-size: 0.84rem;
-    font-weight: 700;
-    cursor: pointer;
-    white-space: nowrap;
+    background: var(--accent); color: #062116; border: 1px solid var(--accent);
+    padding: 9px 14px; border-radius: 8px; font-size: 0.84rem; font-weight: 700;
+    cursor: pointer; white-space: nowrap; transition: 0.15s ease;
   }
   .btn:hover { filter: brightness(1.06); }
-  .btn-secondary {
-    background: var(--surface-2);
-    color: var(--text);
-    border: 1px solid var(--border-strong);
+  .btn-sm { padding: 5px 10px; font-size: 0.76rem; border-radius: 6px; }
+  .btn-secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--border-strong); }
+  .btn-secondary:hover { background: var(--surface-3); }
+  .btn-danger { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.45); }
+  .btn-amber { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.4); }
+  .quick-actions {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px;
   }
-  .btn-danger {
-    background: var(--red-dim);
-    color: var(--red);
-    border: 1px solid rgba(248, 113, 113, 0.45);
-  }
-  .controls {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-bottom: 12px;
-  }
-  .controls-row {
-    display: flex;
-    gap: 8px;
-  }
+  @media (min-width: 640px) { .quick-actions { grid-template-columns: repeat(4, 1fr); } }
+  .controls { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+  .controls-row { display: flex; gap: 8px; }
   .controls-row select { flex: 1; }
   @media (min-width: 640px) {
     .controls { flex-direction: row; }
@@ -1286,204 +1285,69 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .controls-row { flex: 1.5; }
   }
   .table-scroll {
-    width: 100%;
-    overflow: auto;
-    max-height: 62vh;
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    width: 100%; overflow: auto; max-height: 62vh;
+    border: 1px solid var(--border); border-radius: 8px;
   }
-  table {
-    width: 100%;
-    min-width: 480px;
-    border-collapse: collapse;
-    font-size: 0.86rem;
-  }
-  th, td {
-    padding: 11px 12px;
-    text-align: left;
-    border-bottom: 1px solid var(--border);
-    white-space: nowrap;
-  }
+  table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
   th {
-    background: var(--surface-2);
-    color: var(--text-muted);
-    position: sticky;
-    top: 0;
-    z-index: 2;
-    font-size: 0.74rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    background: var(--surface-2); color: var(--text-muted); position: sticky; top: 0; z-index: 2;
+    font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
   }
   td.sticky-col, th.sticky-col {
-    position: sticky;
-    left: 0;
-    background: var(--surface);
-    z-index: 1;
-    border-right: 1px solid var(--border);
+    position: sticky; left: 0; background: var(--surface); z-index: 1; border-right: 1px solid var(--border);
   }
-  th.sticky-col {
-    background: var(--surface-2);
-    z-index: 3;
-  }
+  th.sticky-col { background: var(--surface-2); z-index: 3; }
   tbody tr:hover td { background: var(--surface-2); }
   .badge {
-    display: inline-block;
-    font-size: 0.72rem;
-    font-weight: 700;
-    padding: 3px 8px;
-    border-radius: 999px;
+    display: inline-block; font-size: 0.71rem; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
   }
   .badge.adm { background: var(--amber-dim); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.35); }
   .badge.wl { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(52, 211, 153, 0.35); }
   .badge.idle { background: rgba(158, 179, 166, 0.12); color: var(--text-muted); border: 1px solid var(--border); }
+  .badge.rem { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.35); }
   .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.76rem;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: var(--surface-2);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 0.76rem; font-weight: 600; padding: 4px 10px;
+    border-radius: 999px; background: var(--surface-2); color: var(--text-muted); border: 1px solid var(--border);
   }
-  .status-pill.online {
-    background: var(--accent-dim);
-    color: var(--accent);
-    border-color: rgba(52, 211, 153, 0.4);
+  .status-pill.online { background: var(--accent-dim); color: var(--accent); border-color: rgba(52, 211, 153, 0.4); }
+  .banner {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; margin-bottom: 12px; font-size: 0.84rem; color: var(--amber); font-weight: 600;
   }
-  .quest-banner {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin-bottom: 12px;
-    font-size: 0.85rem;
-    color: var(--amber);
-    font-weight: 600;
-  }
-  .quest-banner.active {
-    color: var(--accent);
-    border-color: rgba(52, 211, 153, 0.45);
-    background: var(--accent-dim);
-  }
-  .quest-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 8px;
-  }
-  @media (min-width: 720px) {
-    .quest-grid {
-      grid-template-columns: 2fr 1.6fr 0.8fr 1fr auto auto;
-    }
-  }
-  .role-form {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-bottom: 12px;
-  }
-  .role-btns {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  @media (min-width: 640px) {
-    .role-form { flex-direction: row; }
-    .role-form input { flex: 1; }
-    .role-btns { display: flex; }
-  }
-  .chip-group-lbl {
-    font-size: 0.74rem;
-    font-weight: 700;
-    color: var(--text-muted);
-    margin: 10px 0 6px;
-    text-transform: uppercase;
-  }
-  .chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
+  .banner.active { color: var(--accent); border-color: rgba(52, 211, 153, 0.45); background: var(--accent-dim); }
+  .grid-2 { display: grid; grid-template-columns: 1fr; gap: 16px; }
+  @media (min-width: 780px) { .grid-2 { grid-template-columns: 1fr 1fr; } }
+  .quest-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+  @media (min-width: 720px) { .quest-grid { grid-template-columns: 2fr 1.6fr 0.8fr 1fr auto auto; } }
+  .form-row { display: flex; flex-direction: column; gap: 8px; }
+  @media (min-width: 640px) { .form-row { flex-direction: row; } .form-row input, .form-row select { flex: 1; } }
+  .chip-group-lbl { font-size: 0.74rem; font-weight: 700; color: var(--text-muted); margin: 10px 0 6px; text-transform: uppercase; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 5px 10px;
-    border-radius: 8px;
-    font-size: 0.82rem;
-    font-weight: 500;
+    display: inline-flex; align-items: center; gap: 8px; background: var(--bg);
+    border: 1px solid var(--border-strong); color: var(--text); padding: 5px 10px;
+    border-radius: 8px; font-size: 0.82rem; font-weight: 500;
   }
-  .chip .del {
-    color: var(--red);
-    font-weight: 700;
-    cursor: pointer;
-    padding: 0 2px;
-  }
-  .cmd-grid {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: 10px;
-  }
-  @media (min-width: 640px) {
-    .cmd-grid { grid-template-columns: repeat(2, 1fr); }
-  }
-  .cmd-item {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 12px;
-  }
-  .cmd-syntax {
-    color: var(--accent);
-    font-weight: 700;
-    font-size: 0.88rem;
-    margin-bottom: 4px;
-  }
-  .cmd-desc {
-    color: var(--text-muted);
-    font-size: 0.82rem;
-  }
-  .auth-box {
-    max-width: 420px;
-    margin: 12px auto;
-    text-align: center;
-    padding: 20px 16px;
-  }
-  .auth-box p {
-    color: var(--text-muted);
-    margin: 6px 0 14px;
-    font-size: 0.86rem;
-  }
-  .auth-row {
-    display: flex;
-    gap: 8px;
-  }
+  .chip .del { color: var(--red); font-weight: 700; cursor: pointer; padding: 0 2px; }
+  .cmd-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  @media (min-width: 640px) { .cmd-grid { grid-template-columns: repeat(2, 1fr); } }
+  .cmd-item { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+  .cmd-syntax { color: var(--accent); font-weight: 700; font-size: 0.88rem; margin-bottom: 4px; }
+  .cmd-desc { color: var(--text-muted); font-size: 0.82rem; }
+  .auth-box { max-width: 420px; margin: 12px auto; text-align: center; padding: 20px 16px; }
+  .auth-box p { color: var(--text-muted); margin: 6px 0 14px; font-size: 0.86rem; }
+  .auth-row { display: flex; gap: 8px; }
   .auth-row input { flex: 1; min-width: 0; }
   .hidden { display: none !important; }
+  .admin-only { }
   #toast {
-    position: fixed;
-    bottom: 16px;
-    left: 16px;
-    right: 16px;
-    max-width: 460px;
-    margin: 0 auto;
-    background: var(--surface-2);
-    border: 1px solid var(--accent);
-    color: var(--text);
-    padding: 11px 14px;
-    border-radius: 8px;
-    font-size: 0.85rem;
-    font-weight: 600;
-    display: none;
-    z-index: 1000;
-    text-align: center;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    position: fixed; bottom: 16px; left: 16px; right: 16px; max-width: 460px; margin: 0 auto;
+    background: var(--surface-2); border: 1px solid var(--accent); color: var(--text);
+    padding: 11px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;
+    display: none; z-index: 1000; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
   }
 </style>
 </head>
@@ -1494,8 +1358,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="brand">
       <div class="brand-dot"></div>
       <div>
-        <div class="brand-title">VinAI</div>
-        <div class="brand-sub">Plato Group Chat Bot &amp; Members list</div>
+        <div class="brand-title">VinAI </div>
+        <div class="brand-sub">Plato Group Chat Bot &amp; rankings</div>
       </div>
     </div>
     <div class="nav-links">
@@ -1507,11 +1371,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </nav>
 
 <div class="wrap">
-  <!-- PUBLIC KPI SUMMARY -->
+  <!-- KPI SUMMARY -->
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-lbl">Members</div>
-      <div class="kpi-val" id="kTotal">--</div>
+      <div class="kpi-lbl">In GC</div>
+      <div class="kpi-val" id="kInGc">--</div>
     </div>
     <div class="kpi">
       <div class="kpi-lbl">Active (7D)</div>
@@ -1522,18 +1386,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="kpi-val" id="kZero">--</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">Weekly Reset</div>
-      <div class="kpi-val" style="font-size:1.05rem; margin-top:8px;">Tue 5PM IST</div>
+      <div class="kpi-lbl">Removed</div>
+      <div class="kpi-val" id="kRemoved" style="color:var(--red);">--</div>
     </div>
   </div>
 
-  <!-- TAB 1: PUBLIC LEADERBOARD -->
+  <!-- TAB 1: LEADERBOARD / ROSTER -->
   <section id="tabLeaderboard">
     <div class="card">
       <div class="card-header">
         <div>
-          <div class="card-title">Weekly Messages Leaderboard</div>
-          <div class="card-sub">Resets every Tuesday at 5:00 PM IST • Live tracked activity</div>
+          <div class="card-title">Weekly Messages Leaderboard &amp; Roster</div>
+          <div class="card-sub">Resets every Tuesday at 5:00 PM IST</div>
         </div>
         <button class="btn btn-secondary" onclick="loadData()">Refresh</button>
       </div>
@@ -1542,9 +1406,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <input type="text" id="searchBox" placeholder="Search username..." oninput="renderTable()">
         <div class="controls-row">
           <select id="filterSelect" onchange="renderTable()">
-            <option value="all">All Members</option>
-            <option value="active">Active (1+ msgs)</option>
-            <option value="inactive">Inactive (0 msgs)</option>
+            <option value="in_gc">In GC (All)</option>
+            <option value="active">Active</option>
+            <option value="inactive">Inactive</option>
+            <option value="removed">Removed</option>
+            <option value="all">Show Everyone</option>
           </select>
         </div>
       </div>
@@ -1554,10 +1420,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <thead>
             <tr>
               <th class="sticky-col"># &nbsp;Username</th>
+              <th>Status</th>
               <th>Role</th>
               <th>Week</th>
               <th>Total</th>
+              <th class="admin-col hidden">AI Used</th>
+              <th class="admin-col hidden">Quest Used</th>
               <th>Last Seen</th>
+              <th class="admin-col hidden">Action</th>
             </tr>
           </thead>
           <tbody id="memberRows"></tbody>
@@ -1577,7 +1447,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="cmd-grid">
         <div class="cmd-item">
           <div class="cmd-syntax mono">!quest</div>
-          <div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Max 4 uses/user/day (resets 5:30 AM IST, 90s cooldown).</div>
+          <div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div>
         </div>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!top / !stats [@user]</div>
@@ -1589,7 +1459,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!limit [@user]</div>
-          <div class="cmd-desc">Checks remaining daily AI commands (40/day limit, resets daily at 1:30 PM IST).</div>
+          <div class="cmd-desc">Checks remaining daily AI commands (resets daily at 1:30 PM IST).</div>
         </div>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!roast [@user]</div>
@@ -1611,44 +1481,81 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 3: ADMIN AUTH & CONTROLS (SHOWN ONLY AFTER VALID PASSCODE) -->
+  <!-- TAB 3: ADMIN AUTH & CONTROLS -->
   <section id="tabAdmin" class="hidden">
-    <!-- Login Prompt -->
     <div class="card auth-box" id="adminLoginCard">
       <div class="card-title">Admin Authentication</div>
-      <p>Enter your admin passcode to unlock daily quest settings, role management, and host status.</p>
+      <p>Enter your admin passcode to unlock remote bot actions, quest &amp; GOTD editors, limit controls, and member kick tools.</p>
       <div class="auth-row">
         <input type="password" id="secretInput" placeholder="Admin passcode" onkeydown="if(event.key==='Enter') loginAdmin()">
         <button class="btn" onclick="loginAdmin()">Unlock</button>
       </div>
     </div>
 
-    <!-- Protected Admin Panel -->
     <div id="adminPanel" class="hidden">
+      <!-- BRIDGE & QUICK ACTIONS -->
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">System Bridge Status</div>
-            <div class="card-sub">Live connection to Android UIAutomator2 host</div>
+            <div class="card-title">System Bridge &amp; Remote Actions</div>
+            <div class="card-sub" id="syncMeta">Last sync: --</div>
           </div>
-          <div style="display:flex; gap:8px; align-items:center;">
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
             <span id="hostBadge" class="status-pill">Checking...</span>
-            <button class="btn btn-secondary" onclick="logoutAdmin()">Lock</button>
+            <button class="btn btn-secondary btn-sm" onclick="logoutAdmin()">Lock</button>
           </div>
         </div>
-        <div style="color:var(--text-muted); font-size:0.84rem;">
-          RAM Write Buffer: <strong style="color:var(--text);" id="kBuf">--</strong> pending user update(s)
+        <div id="queueMeta" class="banner" style="display:none;"></div>
+        <div class="quick-actions">
+          <button class="btn btn-secondary" onclick="triggerAction('sync_members')">🔄 Sync Members</button>
+          <button class="btn btn-secondary" onclick="triggerAction('accept_friend_requests')">🤝 Accept Requests</button>
+          <button class="btn btn-secondary" onclick="triggerAction('invite_all_members')">📨 Invite All</button>
+          <button class="btn btn-danger" onclick="resetWeeklyNow()">🗑️ Reset Weekly</button>
         </div>
       </div>
 
+      <!-- ANNOUNCE & CUSTOM GAME -->
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Send Announcement as Bot</div>
+              <div class="card-sub">Posts directly to the GC via your phone bridge</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <input type="text" id="announceText" placeholder="Write announcement message...">
+            <button class="btn" onclick="sendAnnouncement()">Send to GC</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Create Custom Game (!cgame)</div>
+              <div class="card-sub">Spin up a live lobby on demand</div>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <input type="text" id="cgGame" placeholder="Game (e.g. Bingo)">
+            <input type="number" id="cgPlayers" min="4" max="16" value="4" placeholder="Players">
+          </div>
+          <div class="form-row">
+            <input type="text" id="cgOptions" placeholder="Options (e.g. Blackout)">
+            <button class="btn" onclick="createCustomGame()">Create Now</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- DAILY QUEST CONTROL -->
       <div class="card">
         <div class="card-header">
           <div>
             <div class="card-title">Daily Quest Control</div>
-            <div class="card-sub">Resets automatically at 5:30 AM IST • Max 4/user • 90s global cooldown</div>
+            <div class="card-sub">Resets automatically at 5:30 AM IST</div>
           </div>
         </div>
-        <div id="questStatus" class="quest-banner">No quest set for today</div>
+        <div id="questStatus" class="banner">No quest set for today</div>
         <div class="quest-grid">
           <input type="text" id="qGame" placeholder="Game name (e.g. Brawlbots)">
           <select id="qWhere">
@@ -1662,6 +1569,64 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- HOURLY GOTD & RUNTIME SETTINGS -->
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Hourly Game of the Day (!gotd)</div>
+              <div class="card-sub">Auto-creates every hour at N:00 IST</div>
+            </div>
+          </div>
+          <div id="gotdStatus" class="banner">No hourly game set</div>
+          <div class="form-row">
+            <input type="text" id="gotdInput" placeholder="e.g. bingo 15 Blackout">
+            <button class="btn" onclick="saveGotd()">Set</button>
+            <button class="btn btn-danger" onclick="clearGotd()">Off</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Limits &amp; Maintenance</div>
+              <div class="card-sub">Live server settings</div>
+            </div>
+          </div>
+          <div class="form-row" style="margin-bottom:8px;">
+            <input type="number" id="setAiLim" min="1" max="200" placeholder="AI/day">
+            <input type="number" id="setQuestLim" min="1" max="5" placeholder="Quest/day">
+            <input type="number" id="setQuestCd" min="60" max="300" placeholder="CD (sec)">
+          </div>
+          <div class="form-row">
+            <select id="setMaint">
+              <option value="false">Bot Active (Normal)</option>
+              <option value="true">Maintenance Mode (Admins Only)</option>
+            </select>
+            <button class="btn" onclick="saveSettings()">Save Settings</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- RESET LIMITS & ACCESS CONTROL -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Reset Daily User Limits</div>
+            <div class="card-sub">Clears daily !ai and/or !quest usage counters</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <input type="text" id="resetUser" placeholder="Username (leave blank for ALL users)">
+          <select id="resetKind">
+            <option value="both">AI + Quest Limits</option>
+            <option value="ai">AI Limit Only</option>
+            <option value="quest">Quest Limit Only</option>
+          </select>
+          <button class="btn btn-amber" onclick="resetLimits()">Reset Limits</button>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header">
           <div>
@@ -1669,17 +1634,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <div class="card-sub">Whitelisted members are protected from inactive kicks</div>
           </div>
         </div>
-        <div class="role-form">
+        <div class="form-row" style="margin-bottom:10px;">
           <input type="text" id="roleInput" placeholder="Enter Plato username...">
-          <div class="role-btns">
-            <button class="btn" onclick="modifyRole('add_admin')">+ Add Admin</button>
-            <button class="btn btn-secondary" onclick="modifyRole('add_whitelist')">+ Whitelist</button>
-          </div>
+          <button class="btn" onclick="modifyRole('add_admin')">+ Add Admin</button>
+          <button class="btn btn-secondary" onclick="modifyRole('add_whitelist')">+ Whitelist</button>
         </div>
-
         <div class="chip-group-lbl">Admins List</div>
         <div class="chips" id="adminChips"></div>
-
         <div class="chip-group-lbl">Whitelisted / Protected</div>
         <div class="chips" id="wlChips"></div>
       </div>
@@ -1691,19 +1652,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
   let stateData = { members: [], admins: [], whitelist: [], daily_quest: null, is_admin: false };
-  let isAuthed = false;
 
-  function getSecret() {
-    return localStorage.getItem('vins_secret') || '';
-  }
-
+  function getSecret() { return localStorage.getItem('vins_secret') || ''; }
   function getHeaders() {
-    return {
-      'Content-Type': 'application/json',
-      'X-Admin-Secret': getSecret()
-    };
+    return { 'Content-Type': 'application/json', 'X-Admin-Secret': getSecret() };
   }
-
   function toast(msg) {
     const el = document.getElementById('toast');
     el.textContent = msg;
@@ -1711,46 +1664,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     clearTimeout(window._tt);
     window._tt = setTimeout(() => el.style.display = 'none', 3200);
   }
-
   function switchTab(tab) {
     document.getElementById('tabLeaderboard').classList.toggle('hidden', tab !== 'leaderboard');
     document.getElementById('tabAbout').classList.toggle('hidden', tab !== 'about');
     document.getElementById('tabAdmin').classList.toggle('hidden', tab !== 'admin');
-
     document.getElementById('navLeaderboard').classList.toggle('active', tab === 'leaderboard');
     document.getElementById('navAbout').classList.toggle('active', tab === 'about');
     document.getElementById('navAdmin').classList.toggle('active', tab === 'admin');
   }
-
   function updateAuthUI(authed) {
-    isAuthed = authed;
     document.getElementById('adminLoginCard').classList.toggle('hidden', authed);
     document.getElementById('adminPanel').classList.toggle('hidden', !authed);
     document.getElementById('navAdmin').textContent = authed ? 'Admin Controls' : 'Admin Login';
+    document.querySelectorAll('.admin-col').forEach(el => el.classList.toggle('hidden', !authed));
   }
-
   async function loginAdmin() {
     const val = document.getElementById('secretInput').value.trim();
     if (!val) return toast('Enter the admin passcode first');
     try {
-      const res = await fetch('/api/admin/verify', {
-        method: 'POST',
-        headers: { 'X-Admin-Secret': val }
-      });
-      if (!res.ok) {
-        updateAuthUI(false);
-        return toast('Invalid passcode');
-      }
+      const res = await fetch('/api/admin/verify', { method: 'POST', headers: { 'X-Admin-Secret': val } });
+      if (!res.ok) { updateAuthUI(false); return toast('Invalid passcode'); }
       localStorage.setItem('vins_secret', val);
       document.getElementById('secretInput').value = '';
       updateAuthUI(true);
       toast('Admin controls unlocked');
       loadData();
-    } catch (e) {
-      toast('Failed to verify passcode');
-    }
+    } catch (e) { toast('Failed to verify passcode'); }
   }
-
   function logoutAdmin() {
     localStorage.removeItem('vins_secret');
     updateAuthUI(false);
@@ -1758,7 +1698,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     toast('Admin controls locked');
     loadData();
   }
-
   function timeAgo(ts) {
     if (!ts) return 'Never';
     const diff = Math.floor(Date.now() / 1000 - ts);
@@ -1767,21 +1706,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (diff < 86400) return Math.floor(diff / 3600) + 'h ago';
     return Math.floor(diff / 86400) + 'd ago';
   }
-
   async function loadData() {
     try {
       const res = await fetch('/api/dashboard', { headers: getHeaders() });
       const data = await res.json();
       stateData = data;
-
       updateAuthUI(Boolean(data.is_admin));
 
-      document.getElementById('kTotal').textContent = data.members.length;
-      document.getElementById('kActive').textContent = data.members.filter(m => m.weekly_msgs > 0).length;
-      document.getElementById('kZero').textContent = data.members.filter(m => m.weekly_msgs === 0).length;
+      const inGcList = data.members.filter(m => m.in_gc !== false);
+      const removedList = data.members.filter(m => m.in_gc === false);
+      document.getElementById('kInGc').textContent = inGcList.length;
+      document.getElementById('kActive').textContent = inGcList.filter(m => m.weekly_msgs > 0).length;
+      document.getElementById('kZero').textContent = inGcList.filter(m => m.weekly_msgs === 0).length;
+      document.getElementById('kRemoved').textContent = removedList.length;
 
       if (data.is_admin) {
-        document.getElementById('kBuf').textContent = data.buffered_updates;
         const hb = document.getElementById('hostBadge');
         if (data.host_online) {
           hb.className = 'status-pill online';
@@ -1790,92 +1729,222 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hb.className = 'status-pill';
           hb.textContent = data.active_host ? 'Idle • ' + data.active_host : 'Standby';
         }
+        const ss = data.last_member_sync_stats || {};
+        document.getElementById('syncMeta').textContent = data.last_member_sync_ts
+          ? `Last sync: ${timeAgo(data.last_member_sync_ts)} • Scanned: ${ss.scanned || 0} • New: ${ss.added || 0} • Removed: ${ss.removed || 0} • Buffer: ${data.buffered_updates}`
+          : `Buffer: ${data.buffered_updates} pending • No full sync recorded yet`;
+
+        const qm = document.getElementById('queueMeta');
+        if (data.pending_actions && data.pending_actions.length) {
+          qm.style.display = 'block';
+          qm.className = 'banner active';
+          qm.textContent = 'Queued for phone: ' + data.pending_actions.join(' → ');
+        } else { qm.style.display = 'none'; }
 
         const qs = document.getElementById('questStatus');
         if (data.daily_quest && data.daily_quest.game) {
           const q = data.daily_quest;
-          const modeLabel = q.in_gc ? 'Completable in GC' : 'Outside GC Only (DM/Public/Ranked)';
-          qs.className = 'quest-banner active';
-          qs.textContent = `Active Quest: ${q.game} • ${q.num_games} game(s) • ${q.min_players}P • ${modeLabel}`;
+          qs.className = 'banner active';
+          qs.textContent = `Active Quest: ${q.game} • ${q.num_games} game(s) • ${q.min_players}P • ${q.in_gc ? 'Completable in GC' : 'Outside GC Only'}`;
         } else {
-          qs.className = 'quest-banner';
+          qs.className = 'banner';
           qs.textContent = 'No quest set for today (resets automatically at 5:30 AM IST)';
         }
+
+        const gs = document.getElementById('gotdStatus');
+        if (data.gotd && data.gotd.game) {
+          gs.className = 'banner active';
+          gs.textContent = `Active GOTD: ${data.gotd.game} • ${data.gotd.players}P • Live`;
+        } else {
+          gs.className = 'banner';
+          gs.textContent = 'No hourly game set';
+        }
+
+        document.getElementById('setAiLim').value = data.daily_ai_limit;
+        document.getElementById('setQuestLim').value = data.daily_quest_user_limit;
+        document.getElementById('setQuestCd').value = data.quest_global_cooldown_sec;
+        document.getElementById('setMaint').value = String(Boolean(data.maintenance_mode));
         renderChips();
       }
-
       renderTable();
-    } catch (e) {
-      toast('Failed to refresh dashboard');
-    }
+    } catch (e) { toast('Failed to refresh dashboard'); }
   }
-
   function renderChips() {
     document.getElementById('adminChips').innerHTML = (stateData.admins || []).map(u =>
       `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_admin', '${u}')">×</span></div>`
     ).join('');
-
     document.getElementById('wlChips').innerHTML = (stateData.whitelist || []).map(u =>
       `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_whitelist', '${u}')">×</span></div>`
     ).join('');
   }
-
   function renderTable() {
     const q = document.getElementById('searchBox').value.toLowerCase().trim();
     const filter = document.getElementById('filterSelect').value;
+    const isAdmin = Boolean(stateData.is_admin);
+    const aiLim = stateData.daily_ai_limit || 40;
+    const qLim = stateData.daily_quest_user_limit || 4;
 
     const filtered = (stateData.members || []).filter(m => {
       const low = m.username.toLowerCase();
       if (q && !low.includes(q)) return false;
-      if (filter === 'active' && m.weekly_msgs <= 0) return false;
-      if (filter === 'inactive' && m.weekly_msgs > 0) return false;
+      if (filter === 'in_gc' && m.in_gc === false) return false;
+      if (filter === 'active' && (m.in_gc === false || m.weekly_msgs <= 0)) return false;
+      if (filter === 'inactive' && (m.in_gc === false || m.weekly_msgs > 0)) return false;
+      if (filter === 'removed' && m.in_gc !== false) return false;
       return true;
     });
 
     document.getElementById('memberRows').innerHTML = filtered.map((m, i) => {
-      let badge = '<span class="badge idle">Member</span>';
-      if (m.role === 'ADMIN') badge = '<span class="badge adm">Admin</span>';
-      else if (m.role === 'WHITELIST') badge = '<span class="badge wl">Whitelist</span>';
+      const inGc = m.in_gc !== false;
+      const statusBadge = inGc
+        ? '<span class="badge wl">In GC</span>'
+        : '<span class="badge rem">Removed</span>';
+      let roleBadge = '<span class="badge idle">Member</span>';
+      if (m.role === 'ADMIN') roleBadge = '<span class="badge adm">Admin</span>';
+      else if (m.role === 'WHITELIST') roleBadge = '<span class="badge wl">Whitelist</span>';
 
-      return `<tr>
+      const canKick = isAdmin && inGc && m.role === 'MEMBER';
+      const actionCell = isAdmin
+        ? `<td>${canKick ? `<button class="btn btn-danger btn-sm" onclick="kickUser('${m.username}')">Kick</button>` : '<span style="color:var(--text-muted); font-size:0.75rem;">—</span>'}</td>`
+        : '';
+      const aiCell = isAdmin ? `<td class="mono">${m.ai_used || 0}/${aiLim}</td>` : '';
+      const qCell = isAdmin ? `<td class="mono">${m.quest_used || 0}/${qLim}</td>` : '';
+
+      return `<tr style="${!inGc ? 'opacity:0.65;' : ''}">
         <td class="sticky-col"><span style="color:var(--text-muted); margin-right:6px;">${String(i + 1).padStart(2, '0')}</span><strong>${m.username}</strong></td>
-        <td>${badge}</td>
+        <td>${statusBadge}</td>
+        <td>${roleBadge}</td>
         <td><strong>${m.weekly_msgs}</strong></td>
         <td>${m.total_msgs}</td>
+        ${aiCell}
+        ${qCell}
         <td style="color:var(--text-muted);">${timeAgo(m.last_seen)}</td>
+        ${actionCell}
       </tr>`;
     }).join('');
   }
-
+  async function triggerAction(type, extra = {}) {
+    try {
+      const res = await fetch('/api/admin/action', {
+        method: 'POST', headers: getHeaders(),
+        body: JSON.stringify({ type, ...extra })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      toast(data.message || 'Queued for phone');
+      loadData();
+    } catch (e) { toast('Failed to queue action'); }
+  }
+  function kickUser(username) {
+    if (!confirm(`Queue remote kick for ${username}?`)) return;
+    triggerAction('kick', { target: username });
+  }
+  function sendAnnouncement() {
+    const inp = document.getElementById('announceText');
+    const msg = inp.value.trim();
+    if (!msg) return toast('Enter an announcement message');
+    inp.value = '';
+    triggerAction('announce', { message: msg });
+  }
+  function createCustomGame() {
+    const game = document.getElementById('cgGame').value.trim();
+    const players = parseInt(document.getElementById('cgPlayers').value || '4', 10);
+    const options = document.getElementById('cgOptions').value.trim();
+    if (!game) return toast('Enter game name');
+    triggerAction('create_game', { game, players, options });
+  }
+  async function resetWeeklyNow() {
+    if (!confirm('Reset ALL weekly message counters to 0 right now?')) return;
+    try {
+      const res = await fetch('/api/admin/reset_weekly', { method: 'POST', headers: getHeaders() });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      toast(data.message || 'Weekly counters reset');
+      loadData();
+    } catch (e) { toast('Reset failed'); }
+  }
+  async function saveSettings() {
+    const daily_ai_limit = parseInt(document.getElementById('setAiLim').value || '40', 10);
+    const daily_quest_user_limit = parseInt(document.getElementById('setQuestLim').value || '4', 10);
+    const quest_global_cooldown_sec = parseFloat(document.getElementById('setQuestCd').value || '90');
+    const maintenance_mode = document.getElementById('setMaint').value === 'true';
+    try {
+      const res = await fetch('/api/admin/settings', {
+        method: 'POST', headers: getHeaders(),
+        body: JSON.stringify({ daily_ai_limit, daily_quest_user_limit, quest_global_cooldown_sec, maintenance_mode })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      toast(data.message || 'Settings saved');
+      loadData();
+    } catch (e) { toast('Failed to save settings'); }
+  }
+  async function resetLimits() {
+    const target = document.getElementById('resetUser').value.replace(/^@/, '').trim();
+    const kind = document.getElementById('resetKind').value;
+    const scope = target ? 'user' : 'all';
+    if (scope === 'all' && !confirm(`Reset ${kind.toUpperCase()} limits for ALL users?`)) return;
+    try {
+      const res = await fetch('/api/admin/reset_limits', {
+        method: 'POST', headers: getHeaders(),
+        body: JSON.stringify({ scope, target, kind })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      document.getElementById('resetUser').value = '';
+      toast(data.message || 'Limits reset');
+      loadData();
+    } catch (e) { toast('Failed to reset limits'); }
+  }
+  async function saveGotd() {
+    const raw_args = document.getElementById('gotdInput').value.trim();
+    if (!raw_args) return toast('Enter game, players, and optional settings');
+    try {
+      const res = await fetch('/api/admin/gotd', {
+        method: 'POST', headers: getHeaders(),
+        body: JSON.stringify({ op: 'set', raw_args })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      toast(data.message || 'GOTD updated');
+      loadData();
+    } catch (e) { toast('Failed to set GOTD'); }
+  }
+  async function clearGotd() {
+    try {
+      const res = await fetch('/api/admin/gotd', {
+        method: 'POST', headers: getHeaders(),
+        body: JSON.stringify({ op: 'clear' })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Access denied');
+      document.getElementById('gotdInput').value = '';
+      toast(data.message || 'GOTD disabled');
+      loadData();
+    } catch (e) { toast('Failed to clear GOTD'); }
+  }
   async function saveQuest() {
     const game = document.getElementById('qGame').value.trim();
     const in_gc = document.getElementById('qWhere').value === 'gc';
     const num_games = parseInt(document.getElementById('qCount').value || '2', 10);
     const rawPlayers = document.getElementById('qPlayers').value.trim();
     const min_players = rawPlayers ? parseInt(rawPlayers, 10) : null;
-
     if (!game) return toast('Enter quest game name');
-
     try {
       const res = await fetch('/api/admin/quest', {
-        method: 'POST',
-        headers: getHeaders(),
+        method: 'POST', headers: getHeaders(),
         body: JSON.stringify({ op: 'set', game, num_games, min_players, in_gc })
       });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Access denied');
       toast(data.message || 'Quest updated');
       loadData();
-    } catch (e) {
-      toast('Failed to set quest');
-    }
+    } catch (e) { toast('Failed to set quest'); }
   }
-
   async function clearQuest() {
     try {
       const res = await fetch('/api/admin/quest', {
-        method: 'POST',
-        headers: getHeaders(),
+        method: 'POST', headers: getHeaders(),
         body: JSON.stringify({ op: 'clear' })
       });
       const data = await res.json();
@@ -1884,27 +1953,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('qPlayers').value = '';
       toast(data.message || 'Quest cleared');
       loadData();
-    } catch (e) {
-      toast('Failed to clear quest');
-    }
+    } catch (e) { toast('Failed to clear quest'); }
   }
-
   async function runRoleOp(op, target) {
     try {
       const res = await fetch('/api/admin/role', {
-        method: 'POST',
-        headers: getHeaders(),
+        method: 'POST', headers: getHeaders(),
         body: JSON.stringify({ op, target })
       });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Access denied');
       toast(data.message || 'Updated');
       loadData();
-    } catch (e) {
-      toast('Command failed');
-    }
+    } catch (e) { toast('Command failed'); }
   }
-
   function modifyRole(op) {
     const inp = document.getElementById('roleInput');
     const val = inp.value.replace(/^@/, '').trim();
@@ -1912,7 +1974,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     inp.value = '';
     runRoleOp(op, val);
   }
-
   loadData();
   setInterval(loadData, 15000);
 </script>
@@ -1928,12 +1989,12 @@ def dashboard_ui():
 
 @app.get("/health")
 def health():
-    tracked = members_col.count_documents({}) if members_col is not None else 0
+    tracked = members_col.count_documents({"in_gc": {"$ne": False}}) if members_col is not None else 0
     return {
         "status": "online",
         "bot": BOT_NAME,
         "mongo_connected": members_col is not None,
-        "tracked_members": tracked,
+        "tracked_members_in_gc": tracked,
         "buffered_users": len(pending_updates),
     }
 
@@ -1950,6 +2011,9 @@ def api_admin_verify(x_admin_secret: str = Header(default="")):
 def api_dashboard(x_admin_secret: str = Header(default="")):
     cfg = get_config()
     authed = is_valid_admin_secret(x_admin_secret)
+    ai_lim, q_lim, q_cd, maint = get_runtime_limits(cfg)
+    ai_day = get_ai_quota_day_key()
+    q_day = get_quest_day_key()
 
     admins_set = {x.lower() for x in cfg.get("admins", [])}
     wl_set = {x.lower() for x in cfg.get("whitelist", [])}
@@ -1961,20 +2025,21 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
             uname = m.get("username", "")
             low = uname.lower()
             role = "ADMIN" if low in admins_set else "WHITELIST" if low in wl_set else "MEMBER"
-            members.append({
+            item = {
                 "username": uname,
                 "role": role,
+                "in_gc": m.get("in_gc", True) is not False,
                 "weekly_msgs": m.get("weekly_msgs", 0),
                 "total_msgs": m.get("total_msgs", 0),
                 "last_seen": m.get("last_seen", 0),
-            })
+            }
+            if authed:
+                item["ai_used"] = int(m.get("ai_daily_used", 0)) if m.get("ai_day_key") == ai_day else 0
+                item["quest_used"] = int(m.get("quest_daily_used", 0)) if m.get("quest_day_key") == q_day else 0
+            members.append(item)
 
     if not authed:
-        return {
-            "bot": BOT_NAME,
-            "is_admin": False,
-            "members": members,
-        }
+        return {"bot": BOT_NAME, "is_admin": False, "members": members}
 
     now = time.time()
     host_online = bool(active_host["device_id"] and (now - active_host["last_seen"]) <= HOST_TIMEOUT_SEC)
@@ -1987,9 +2052,145 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
         "admins": cfg.get("admins", []),
         "whitelist": cfg.get("whitelist", []),
         "daily_quest": cfg.get("daily_quest"),
+        "gotd": cfg.get("gotd"),
+        "daily_ai_limit": ai_lim,
+        "daily_quest_user_limit": q_lim,
+        "quest_global_cooldown_sec": q_cd,
+        "maintenance_mode": maint,
+        "last_member_sync_ts": cfg.get("last_member_sync_ts", 0.0),
+        "last_member_sync_stats": cfg.get("last_member_sync_stats", {}),
+        "pending_actions": get_pending_actions_summary(),
         "members": members,
         "buffered_updates": len(pending_updates),
     }
+
+
+@app.post("/api/admin/action")
+def api_admin_action(payload: AdminActionPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    atype = payload.type
+
+    if atype == "sync_members":
+        enqueue_dashboard_action({"type": "sync_members"})
+        return {"status": "ok", "message": "Queued full GC member sync"}
+
+    if atype == "accept_friend_requests":
+        enqueue_dashboard_action({"type": "accept_friend_requests"})
+        return {"status": "ok", "message": "Queued Accept Friend Requests"}
+
+    if atype == "invite_all_members":
+        enqueue_dashboard_action({"type": "invite_all_members"})
+        return {"status": "ok", "message": "Queued Invite All Members"}
+
+    if atype == "kick":
+        target = payload.target.lstrip("@").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="TARGET USERNAME REQUIRED")
+        enqueue_dashboard_action({"type": "kick", "targets": [target]})
+        return {"status": "ok", "message": f"Queued kick for {target}"}
+
+    if atype == "announce":
+        msg = payload.message.strip()
+        if not msg:
+            raise HTTPException(status_code=400, detail="MESSAGE REQUIRED")
+        pages = paginate_reply(msg)
+        enqueue_dashboard_action({"type": "announce", "messages": pages})
+        return {"status": "ok", "message": "Queued announcement to GC"}
+
+    if atype == "create_game":
+        raw_arg = f"{payload.game.strip()} {payload.players} {payload.options.strip()}".strip()
+        action, err = parse_cgame_args(raw_arg, "!cgame")
+        if err:
+            raise HTTPException(status_code=400, detail=err)
+        enqueue_dashboard_action(action)
+        return {"status": "ok", "message": f"Queued game: {format_game_summary(action)}"}
+
+    raise HTTPException(status_code=400, detail="INVALID ACTION TYPE")
+
+
+@app.post("/api/admin/settings")
+def api_admin_settings(payload: SettingsPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if config_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    config_col.update_one(
+        {"_id": "bot_config"},
+        {
+            "$set": {
+                "daily_ai_limit": max(1, min(200, payload.daily_ai_limit)),
+                "daily_quest_user_limit": max(1, min(20, payload.daily_quest_user_limit)),
+                "quest_global_cooldown_sec": max(15.0, min(300.0, payload.quest_global_cooldown_sec)),
+                "maintenance_mode": bool(payload.maintenance_mode),
+            }
+        },
+        upsert=True,
+    )
+    return {"status": "ok", "message": "Settings updated"}
+
+
+@app.post("/api/admin/reset_limits")
+def api_admin_reset_limits(payload: ResetLimitsPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if members_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    unset_fields = {}
+    if payload.kind in ("ai", "both"):
+        unset_fields["ai_daily_used"] = 0
+        unset_fields["ai_day_key"] = ""
+    if payload.kind in ("quest", "both"):
+        unset_fields["quest_daily_used"] = 0
+        unset_fields["quest_day_key"] = ""
+
+    if payload.scope == "all" or not payload.target.strip():
+        members_col.update_many({}, {"$set": unset_fields})
+        if payload.kind in ("ai", "both"):
+            with ai_usage_lock:
+                ai_usage_cache.clear()
+        if payload.kind in ("quest", "both"):
+            with quest_usage_lock:
+                quest_usage_cache.clear()
+        return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for ALL users"}
+
+    key = payload.target.lstrip("@").strip().lower()
+    members_col.update_one({"_id": key}, {"$set": unset_fields})
+    if payload.kind in ("ai", "both"):
+        with ai_usage_lock:
+            ai_usage_cache.pop(key, None)
+    if payload.kind in ("quest", "both"):
+        with quest_usage_lock:
+            quest_usage_cache.pop(key, None)
+    return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for {payload.target}"}
+
+
+@app.post("/api/admin/reset_weekly")
+def api_admin_reset_weekly(x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if members_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
+    return {"status": "ok", "message": "All weekly message counters reset to 0"}
+
+
+@app.post("/api/admin/gotd")
+def api_admin_gotd(payload: GotdPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if config_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    if payload.op == "clear":
+        config_col.update_one({"_id": "bot_config"}, {"$set": {"gotd": None}}, upsert=True)
+        return {"status": "ok", "message": "Hourly GOTD disabled"}
+    parsed, err = parse_cgame_args(payload.raw_args, "!gotd")
+    if err:
+        raise HTTPException(status_code=400, detail=err)
+    gotd_doc = {
+        "game": parsed["game"],
+        "players": parsed["players"],
+        "mode": "Live",
+        "options": parsed["options"],
+        "set_by": "Dashboard",
+    }
+    config_col.update_one({"_id": "bot_config"}, {"$set": {"gotd": gotd_doc}}, upsert=True)
+    return {"status": "ok", "message": f"GOTD set: {format_game_summary(gotd_doc)}"}
 
 
 @app.post("/api/admin/quest")
@@ -1997,30 +2198,19 @@ def api_admin_quest(payload: QuestPayload, x_admin_secret: str = Header(default=
     verify_admin_token(x_admin_secret)
     if config_col is None:
         raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
-
     if payload.op == "clear":
         save_daily_quest(None, set_by="Dashboard")
         return {"status": "ok", "message": "DAILY QUEST CLEARED"}
-
     game = payload.game.strip()
     if not game:
         raise HTTPException(status_code=400, detail="GAME NAME REQUIRED")
-
     num_games = max(1, min(5, int(payload.num_games or 2)))
     min_players = infer_min_players(game, payload.min_players)
     saved = save_daily_quest(
-        {
-            "game": game,
-            "num_games": num_games,
-            "min_players": min_players,
-            "in_gc": payload.in_gc,
-        },
+        {"game": game, "num_games": num_games, "min_players": min_players, "in_gc": payload.in_gc},
         set_by="Dashboard",
     )
-    return {
-        "status": "ok",
-        "message": f"QUEST SET: {saved['game'].upper()} ({saved['num_games']}X, {saved['min_players']}P)",
-    }
+    return {"status": "ok", "message": f"QUEST SET: {saved['game'].upper()} ({saved['num_games']}X, {saved['min_players']}P)"}
 
 
 @app.post("/api/admin/role")
@@ -2028,51 +2218,47 @@ def api_admin_role(payload: RoleOpPayload, x_admin_secret: str = Header(default=
     verify_admin_token(x_admin_secret)
     if config_col is None:
         raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
-
     ensure_db_initialized_and_check_reset()
     op = payload.op
     target = payload.target.lstrip("@").strip()
     if not target:
         raise HTTPException(status_code=400, detail="USERNAME REQUIRED")
-
     cfg = get_config()
-
     if op == "add_admin":
         if not any(u.lower() == target.lower() for u in cfg.get("admins", [])):
-            config_col.update_one(
-                {"_id": "bot_config"},
-                {"$addToSet": {"admins": target, "whitelist": target}},
-                upsert=True,
-            )
+            config_col.update_one({"_id": "bot_config"}, {"$addToSet": {"admins": target, "whitelist": target}}, upsert=True)
         return {"status": "ok", "message": f"ADDED {target} TO ADMINS & WHITELIST"}
-
     if op == "remove_admin":
         existing = next((u for u in cfg.get("admins", []) if u.lower() == target.lower()), None)
         if existing:
             config_col.update_one({"_id": "bot_config"}, {"$pull": {"admins": existing}})
         return {"status": "ok", "message": f"REMOVED {target} FROM ADMINS"}
-
     if op == "add_whitelist":
         if not any(u.lower() == target.lower() for u in cfg.get("whitelist", [])):
-            config_col.update_one(
-                {"_id": "bot_config"},
-                {"$addToSet": {"whitelist": target}},
-                upsert=True,
-            )
+            config_col.update_one({"_id": "bot_config"}, {"$addToSet": {"whitelist": target}}, upsert=True)
         return {"status": "ok", "message": f"PROTECTED {target} IN WHITELIST"}
-
     if op == "remove_whitelist":
         existing = next((u for u in cfg.get("whitelist", []) if u.lower() == target.lower()), None)
         if existing:
             config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": existing}})
         return {"status": "ok", "message": f"REMOVED {target} FROM WHITELIST"}
-
     raise HTTPException(status_code=400, detail="INVALID OPERATION")
+
+
+@app.get("/poll_actions")
+def poll_actions(device_id: str = "", x_bot_secret: str = Header(default="")):
+    if BOT_SECRET and x_bot_secret != BOT_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    if device_id:
+        active_host["device_id"] = device_id
+        active_host["last_seen"] = time.time()
+    action = pop_dashboard_action()
+    return {"action": action}
 
 
 @app.get("/event")
 def event_status():
-    tracked = members_col.count_documents({}) if members_col is not None else 0
+    tracked = members_col.count_documents({"in_gc": {"$ne": False}}) if members_col is not None else 0
     return {
         "endpoint": "/event",
         "method_for_bot": "POST",
@@ -2080,7 +2266,7 @@ def event_status():
         "bot": BOT_NAME,
         "active_host": active_host["device_id"],
         "mongo_connected": members_col is not None,
-        "tracked_members": tracked,
+        "tracked_members_in_gc": tracked,
         "buffered_updates": len(pending_updates),
     }
 
@@ -2093,21 +2279,26 @@ def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default=
         return {"status": "no_db"}
 
     ensure_db_initialized_and_check_reset()
+    now_ts = time.time()
+    scanned_ids = set()
     ops = []
+
     for raw_name in payload.members:
         name = raw_name.strip()
         if not name or name == "Member":
             continue
+        key = name.lower()
+        scanned_ids.add(key)
         ops.append(
             UpdateOne(
-                {"_id": name.lower()},
+                {"_id": key},
                 {
+                    "$set": {"username": name, "in_gc": True},
                     "$setOnInsert": {
-                        "username": name,
                         "weekly_msgs": 0,
                         "total_msgs": 0,
                         "last_seen": 0.0,
-                    }
+                    },
                 },
                 upsert=True,
             )
@@ -2118,14 +2309,33 @@ def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default=
         res = members_col.bulk_write(ops, ordered=False)
         inserted = res.upserted_count
 
+    # Mark anyone NOT in the full scan as removed (in_gc=False)
+    removed_count = 0
+    if payload.is_complete and len(scanned_ids) >= 50:
+        rem_res = members_col.update_many(
+            {"_id": {"$nin": list(scanned_ids)}, "in_gc": {"$ne": False}},
+            {"$set": {"in_gc": False, "removed_at": now_ts}},
+        )
+        removed_count = rem_res.modified_count
+
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     config_col.update_one(
         {"_id": "bot_config"},
-        {"$set": {"last_member_sync_date": today_str}},
+        {
+            "$set": {
+                "last_member_sync_date": today_str,
+                "last_member_sync_ts": now_ts,
+                "last_member_sync_stats": {
+                    "scanned": len(scanned_ids),
+                    "added": inserted,
+                    "removed": removed_count,
+                },
+            }
+        },
         upsert=True,
     )
-    print(f"Member sync complete: {len(ops)} scanned, {inserted} new added.")
-    return {"status": "ok", "scanned": len(ops), "added": inserted}
+    print(f"Member sync complete: {len(scanned_ids)} in GC, {inserted} new added, {removed_count} marked removed.")
+    return {"status": "ok", "scanned": len(scanned_ids), "added": inserted, "removed": removed_count}
 
 
 @app.post("/event")
@@ -2149,7 +2359,8 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
 
     gotd_msg, gotd_action = check_hourly_gotd_trigger()
     daily_sync_action = {"type": "sync_members"} if should_trigger_daily_member_sync() else None
-    scheduled_action = gotd_action or daily_sync_action
+    queued_action = pop_dashboard_action()
+    scheduled_action = gotd_action or daily_sync_action or queued_action
 
     if not event.is_trigger:
         if gotd_msg:
