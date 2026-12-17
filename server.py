@@ -49,7 +49,7 @@ ERROR_FALLBACKS = [
     "😴 High demand on my brain right now—let me rest a few seconds and try again!",
     "🛌 Brain cores overheating from all this attention... let me rest for 10s!",
     "☕ Taking a quick breather from heavy traffic—let me rest a bit and ping me again!",
-    "💤 Signal lag from hell, let me rest my sass module for a few seconds...",
+    "💤 Signal lag from Valhalla, let me rest my sass module for a few seconds...",
 ]
 
 QUEST_REFRESH_REPLIES = [
@@ -596,7 +596,6 @@ def get_inactive_users(min_msgs: int = 1) -> list[tuple[str, int, float]]:
 
     now = time.time()
     inactive = []
-    # Only include members who are currently in the GC (in_gc != False)
     for doc in members_col.find({"weekly_msgs": {"$lt": min_msgs}, "in_gc": {"$ne": False}}):
         uname = doc.get("username", doc["_id"])
         if uname.lower() in protected:
@@ -648,7 +647,7 @@ class SettingsPayload(BaseModel):
 
 
 class AdminActionPayload(BaseModel):
-    type: str  # "kick", "sync_members", "accept_friend_requests", "invite_all_members", "create_game", "announce"
+    type: str
     target: str = ""
     message: str = ""
     game: str = ""
@@ -657,9 +656,9 @@ class AdminActionPayload(BaseModel):
 
 
 class ResetLimitsPayload(BaseModel):
-    scope: str = "user"  # "user" or "all"
+    scope: str = "user"
     target: str = ""
-    kind: str = "both"  # "ai", "quest", or "both"
+    kind: str = "both"
 
 
 def is_on_cooldown(text: str) -> bool:
@@ -854,7 +853,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
         if maintenance and not is_admin(sender):
-            return " 🛠️ Bot is currently in maintenance mode—check back soon!", None
+            return "🛠️ Bot is currently in maintenance mode—check back soon!", None
         return ask_gemini(sender, f"Reply directly to {sender} who tagged you in chat: '{text}'"), None
 
     if not text.startswith(PREFIX):
@@ -897,7 +896,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         return (
             f"🎯 Daily Quest Saved!\n"
             f"• Game: {saved['game'].title()} ({saved['num_games']}x • {saved['min_players']}P)\n"
-            f"• Mode: {loc_tag} (Resets 5:30 AM IST)",
+            f"• Mode: {loc_tag}(Resets 5:30 AM IST)",
             None,
         )
 
@@ -926,7 +925,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if not allowed:
             return (
                 f"🚫 Stop farming wins, {sender}! You've reached your daily !quest limit ({cur_q_limit}/{cur_q_limit}).\n\n"
-                f"• Resets at 5:30AM IST.",
+                f"» Resets at 5:30AM IST.",
                 None,
             )
 
@@ -957,7 +956,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         used = get_user_ai_usage(target)
         remaining = max(0, ai_limit - used)
         return (
-            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n» Resets daily at 1:30PM IST",
+            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n• Resets daily at 1:30PM IST",
             None,
         )
 
@@ -991,7 +990,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "Only admins can trigger a full GC member sync.", None
         if arg:
             return "⚠️ Usage: !syncmembers", None
-        return "🔄 Scanning Group Details (up to 500 members) to sync & mark removed users...", {"type": "sync_members"}
+        return "🔄 Scanning Group Details to sync & mark removed users...", {"type": "sync_members"}
 
     if cmd == "whitelist":
         if not is_admin(sender):
@@ -1019,14 +1018,14 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return f"✨ Everyone currently in GC has >= {min_msgs} msg(s) since Tue 5PM!", None
         entries = ", ".join(f"{u} ({m})" for u, m, _ in inactive[:40])
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
-        return f"Inactive <{min_msgs} msg ({len(inactive)} in GC):\n{entries}{suffix}", None
+        return f"📴 <{min_msgs} msg ({len(inactive)} in GC):\n{entries}{suffix}", None
 
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
         target = parse_single_username(arg) if arg else None
         if not target:
-            return "⚠️ Kick a single person at a time.\n\nUsage: !kick @username", None
+            return "⚠️ Kick a single person at a time.\nUsage: !kick @username", None
         return (
             f"👋 Removing {target} from the GC...",
             {"type": "kick", "targets": [target]},
@@ -1048,7 +1047,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         if arg:
             return "⚠️ Usage: !invite", None
         return (
-            " Inviting all friends into the GC 📨",
+            " Inviting all friends into the GC 📨...",
             {"type": "invite_all_members"},
         )
 
@@ -1110,7 +1109,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: *!gotd, !cgame, !accfrs, !invite"
+            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -1256,10 +1255,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   input, select, textarea {
     background: var(--bg); border: 1px solid var(--border-strong); color: var(--text);
     padding: 10px 12px; font-size: 0.88rem; border-radius: 8px; outline: none;
+    width: 100%;
   }
   input::placeholder, textarea::placeholder { color: #6e8578; }
   input:focus, select:focus, textarea:focus {
     border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim);
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    flex: 1;
+    min-width: 0;
+  }
+  .field-label {
+    font-size: 0.71rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .limits-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 10px;
   }
   .btn {
     background: var(--accent); color: #062116; border: 1px solid var(--accent);
@@ -1323,7 +1343,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .quest-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
   @media (min-width: 720px) { .quest-grid { grid-template-columns: 2fr 1.6fr 0.8fr 1fr auto auto; } }
   .form-row { display: flex; flex-direction: column; gap: 8px; }
-  @media (min-width: 640px) { .form-row { flex-direction: row; } .form-row input, .form-row select { flex: 1; } }
+  @media (min-width: 640px) { .form-row { flex-direction: row; align-items: flex-end; } .form-row input, .form-row select { flex: 1; } }
   .chip-group-lbl { font-size: 0.74rem; font-weight: 700; color: var(--text-muted); margin: 10px 0 6px; text-transform: uppercase; }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip {
@@ -1342,7 +1362,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .auth-row { display: flex; gap: 8px; }
   .auth-row input { flex: 1; min-width: 0; }
   .hidden { display: none !important; }
-  .admin-only { }
   #toast {
     position: fixed; bottom: 16px; left: 16px; right: 16px; max-width: 460px; margin: 0 auto;
     background: var(--surface-2); border: 1px solid var(--accent); color: var(--text);
@@ -1358,8 +1377,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="brand">
       <div class="brand-dot"></div>
       <div>
-        <div class="brand-title">VinAI </div>
-        <div class="brand-sub">Plato Group Chat Bot &amp; rankings</div>
+        <div class="brand-title">VinAI</div>
+        <div class="brand-sub">Plato Group Chat Bot &amp; Roster</div>
       </div>
     </div>
     <div class="nav-links">
@@ -1386,7 +1405,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="kpi-val" id="kZero">--</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl">Removed</div>
+      <div class="kpi-lbl">Removed/Left</div>
       <div class="kpi-val" id="kRemoved" style="color:var(--red);">--</div>
     </div>
   </div>
@@ -1409,8 +1428,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <option value="in_gc">In GC (All)</option>
             <option value="active">Active</option>
             <option value="inactive">Inactive</option>
-            <option value="removed">Removed</option>
-            <option value="all">Show Everyone</option>
+            <option value="removed">Removed/Left GC</option>
+            <option value="all">Show All</option>
           </select>
         </div>
       </div>
@@ -1538,7 +1557,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="form-row" style="margin-bottom:8px;">
             <input type="text" id="cgGame" placeholder="Game (e.g. Bingo)">
-            <input type="number" id="cgPlayers" min="4" max="16" value="4" placeholder="Players">
+            <input type="number" id="cgPlayers" min="4" max="20" value="8" placeholder="Players">
           </div>
           <div class="form-row">
             <input type="text" id="cgOptions" placeholder="Options (e.g. Blackout)">
@@ -1552,7 +1571,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="card-header">
           <div>
             <div class="card-title">Daily Quest Control</div>
-            <div class="card-sub">Resets automatically at 5:30 AM IST</div>
+            <div class="card-sub">Resets automatically at 5:30AM IST</div>
           </div>
         </div>
         <div id="questStatus" class="banner">No quest set for today</div>
@@ -1562,7 +1581,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <option value="gc">In GC / Anywhere</option>
             <option value="nogc">DM / Public / Ranked</option>
           </select>
-          <input type="number" id="qCount" min="1" max="5" value="2" placeholder="Games">
+          <input type="number" id="qCount" min="1" max="5" value="2" placeholder="No. of Games">
           <input type="number" id="qPlayers" min="2" max="16" placeholder="Min P (auto)">
           <button class="btn" onclick="saveQuest()">Set Quest</button>
           <button class="btn btn-danger" onclick="clearQuest()">Clear</button>
@@ -1590,19 +1609,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="card-header">
             <div>
               <div class="card-title">Limits &amp; Maintenance</div>
-              <div class="card-sub">Live server settings</div>
+              <div class="card-sub">Bot server settings</div>
             </div>
           </div>
-          <div class="form-row" style="margin-bottom:8px;">
-            <input type="number" id="setAiLim" min="1" max="200" placeholder="AI/day">
-            <input type="number" id="setQuestLim" min="1" max="5" placeholder="Quest/day">
-            <input type="number" id="setQuestCd" min="60" max="300" placeholder="CD (sec)">
+          <div class="limits-grid">
+            <div class="field">
+              <label class="field-label" for="setAiLim">AI / Day (per user)</label>
+              <input type="number" id="setAiLim" min="1" max="50" placeholder="40">
+            </div>
+            <div class="field">
+              <label class="field-label" for="setQuestLim">Quest / Day (per user)</label>
+              <input type="number" id="setQuestLim" min="1" max="5" placeholder="4">
+            </div>
+            <div class="field">
+              <label class="field-label" for="setQuestCd">Quest CD (seconds)</label>
+              <input type="number" id="setQuestCd" min="60" max="300" placeholder="90">
+            </div>
           </div>
           <div class="form-row">
-            <select id="setMaint">
-              <option value="false">Bot Active (Normal)</option>
-              <option value="true">Maintenance Mode (Admins Only)</option>
-            </select>
+            <div class="field">
+              <label class="field-label" for="setMaint">Bot Mode</label>
+              <select id="setMaint">
+                <option value="false">Bot Active (Normal)</option>
+                <option value="true">Maintenance Mode (Admins Only)</option>
+              </select>
+            </div>
             <button class="btn" onclick="saveSettings()">Save Settings</button>
           </div>
         </div>
@@ -1641,7 +1672,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
         <div class="chip-group-lbl">Admins List</div>
         <div class="chips" id="adminChips"></div>
-        <div class="chip-group-lbl">Whitelisted / Protected</div>
+        <div class="chip-group-lbl">Whitelisted</div>
         <div class="chips" id="wlChips"></div>
       </div>
     </div>
@@ -2309,11 +2340,16 @@ def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default=
         res = members_col.bulk_write(ops, ordered=False)
         inserted = res.upserted_count
 
-    # Mark anyone NOT in the full scan as removed (in_gc=False)
+    # Mark anyone NOT in the full scan as removed (in_gc=False), protecting admins/whitelist
     removed_count = 0
-    if payload.is_complete and len(scanned_ids) >= 50:
+    if payload.is_complete and len(scanned_ids) >= 200:
+        cfg = get_config()
+        protected_ids = [u.lower() for u in cfg.get("admins", [])] + [
+            u.lower() for u in cfg.get("whitelist", [])
+        ]
+        exclude_ids = list(scanned_ids | set(protected_ids))
         rem_res = members_col.update_many(
-            {"_id": {"$nin": list(scanned_ids)}, "in_gc": {"$ne": False}},
+            {"_id": {"$nin": exclude_ids}, "in_gc": {"$ne": False}},
             {"$set": {"in_gc": False, "removed_at": now_ts}},
         )
         removed_count = rem_res.modified_count
