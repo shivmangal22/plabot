@@ -31,10 +31,10 @@ DAILY_AI_LIMIT = 40
 # Per-user daily !quest command limit (resets at 5:30 AM IST)
 DAILY_QUEST_USER_LIMIT = 4
 
-# Global cooldown between !quest runs (45–60s window so the previous quest finishes resigning first)
-QUEST_GLOBAL_COOLDOWN_SEC = 55.0
+# Global cooldown between !quest runs (90s so the previous quest finishes resigning first)
+QUEST_GLOBAL_COOLDOWN_SEC = 90.0
 
-MAX_MSG_CHARS = 245
+MAX_MSG_CHARS = 250
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
 
@@ -810,7 +810,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- General Member Command: !quest (max 4/user/day + 55s global cooldown + auto-resign) ---
+    # --- General Member Command: !quest (max 4/user/day + 90s global cooldown + auto-resign) ---
     if cmd == "quest":
         if arg:
             return "⚠️ Usage: !quest", None
@@ -828,7 +828,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             msg = random.choice(QUEST_NOT_IN_GC_REPLIES).format(game=g_title, games=num_games)
             return msg, None
 
-        # Global 55s cooldown check so previous quest can finish & resign before accepting another
+        # Global 90s cooldown check so previous quest can finish & resign before accepting another
         elapsed = time.time() - last_quest_run_ts
         if last_quest_run_ts > 0 and elapsed < QUEST_GLOBAL_COOLDOWN_SEC:
             remaining_secs = int(QUEST_GLOBAL_COOLDOWN_SEC - elapsed) + 1
@@ -1426,7 +1426,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="term-box">
-    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30 IST (MAX 4/USER • 55S CD)</div>
+    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30 IST (MAX 4/USER • 90S CD)</div>
     <div id="questStatus" class="quest-banner">[STATUS: NO QUEST SET FOR TODAY]</div>
     <div class="quest-grid">
       <input type="text" id="qGame" placeholder="GAME NAME (e.g. Bingo)">
