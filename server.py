@@ -1614,15 +1614,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="limits-grid">
             <div class="field">
-              <label class="field-label" for="setAiLim">AI / Day (per user)</label>
+              <label class="field-label" for="setAiLim">AI / Day </label>
               <input type="number" id="setAiLim" min="1" max="50" placeholder="40">
             </div>
             <div class="field">
-              <label class="field-label" for="setQuestLim">Quest / Day (per user)</label>
+              <label class="field-label" for="setQuestLim">Quest / Day </label>
               <input type="number" id="setQuestLim" min="1" max="5" placeholder="4">
             </div>
             <div class="field">
-              <label class="field-label" for="setQuestCd">Quest CD (seconds)</label>
+              <label class="field-label" for="setQuestCd">Quest CD (sec)</label>
               <input type="number" id="setQuestCd" min="60" max="300" placeholder="90">
             </div>
           </div>
