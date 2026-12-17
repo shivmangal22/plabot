@@ -859,7 +859,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         plural = "game" if num_games == 1 else "games"
         return (
             f"🎯 Today's Quest\n{g_title} ({num_games} {plural} • {min_players}P)\n"
-            f"🎮 Creating {num_games} {g_title} {plural}\n• [{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
+            f"🎮 Creating {num_games} {g_title} {plural} • [{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
             action,
         )
 
