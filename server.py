@@ -31,6 +31,9 @@ DAILY_AI_LIMIT = 40
 # Per-user daily !quest command limit (resets at 5:30 AM IST)
 DAILY_QUEST_USER_LIMIT = 4
 
+# Global cooldown between !quest runs (45–60s window so the previous quest finishes resigning first)
+QUEST_GLOBAL_COOLDOWN_SEC = 55.0
+
 MAX_MSG_CHARS = 245
 MAX_LINE_BREAKS = 3
 MAX_PAGINATED_PARTS = 6
@@ -65,12 +68,15 @@ QUEST_NOT_IN_GC_REPLIES = [
     "🎭 Plato said 'not in private groups' for today's {game} quest ({games}x)—go conquer Public rooms or Quick-Play!",
 ]
 
+QUEST_COOLDOWN_REPLIES = [
+    "⏳ Hold up! Still finishing & resigning the previous quest—try again in {secs}s!",
+    "🏃 One quest at a time, speedrunner! Let me wrap up the current one ({secs}s left).",
+    "😅 Easy there! Previous quest is still in progress—give me {secs}s to resign and cool down.",
+]
+
 # Default minimum players for multi-player minimum games when omitted
 GAME_MIN_PLAYERS_DEFAULTS = {
-    "spades": 4,
-    "hearts": 4,
-    "bridge": 4,
-    "euchre": 4,
+    "Rock Cards": 3,
     "werewolf": 7,
 }
 
@@ -95,6 +101,7 @@ pending_updates: dict[str, dict] = {}
 last_flush_ts = time.time()
 last_sync_request_ts = 0.0
 last_gotd_request_ts = 0.0
+last_quest_run_ts = 0.0
 
 # --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
 ai_usage_lock = threading.Lock()
@@ -130,7 +137,6 @@ def get_quest_day_key() -> str:
 
 
 def get_user_ai_usage(username: str) -> int:
-    """Returns how many AI commands username has used in the current quota day."""
     key = username.lower().strip()
     day_key = get_ai_quota_day_key()
 
@@ -187,7 +193,6 @@ def check_and_consume_ai_limit(username: str) -> tuple[bool, int]:
 
 
 def get_user_quest_usage(username: str) -> int:
-    """Returns how many times username has used !quest in the current 5:30 AM IST day."""
     key = username.lower().strip()
     day_key = get_quest_day_key()
 
@@ -208,10 +213,6 @@ def get_user_quest_usage(username: str) -> int:
 
 
 def check_and_consume_quest_limit(username: str) -> tuple[bool, int]:
-    """
-    Enforces max DAILY_QUEST_USER_LIMIT (4) !quest uses per user per day (resets 5:30 AM IST).
-    Returns (allowed, updated_used_count).
-    """
     key = username.lower().strip()
     day_key = get_quest_day_key()
     current_used = get_user_quest_usage(username)
@@ -328,7 +329,6 @@ def get_latest_tuesday_5pm_ist() -> float:
 
 
 def get_latest_530am_ist() -> float:
-    """Returns timestamp of the most recent 5:30 AM IST boundary (daily quest reset)."""
     now_ist = datetime.now(IST)
     target = now_ist.replace(hour=5, minute=30, second=0, microsecond=0)
     if now_ist < target:
@@ -364,7 +364,6 @@ def ensure_db_initialized_and_check_reset():
         updates["last_reset_ts"] = latest_reset_boundary
         print("Weekly message counters reset for Tuesday 5:00 PM IST!")
 
-    # Reset daily quest & per-user !quest counters at 5:30 AM IST
     if cfg.get("last_quest_reset_ts", 0) < latest_quest_boundary:
         updates["daily_quest"] = None
         updates["last_quest_reset_ts"] = latest_quest_boundary
@@ -501,6 +500,7 @@ def check_hourly_gotd_trigger() -> tuple[str | None, dict | None]:
         "mode": "Live",
         "options": gotd.get("options", []),
         "count": 1,
+        "resign_after": False,
     }
     hour_label = now_ist.strftime("%I:00 %p IST").lstrip("0")
     msg = f" ⏰ {hour_label}\n🎮 Creating Hourly game!\n{format_game_summary(action)}"
@@ -640,7 +640,6 @@ def judge_prompt(sender: str, mode_rules: str) -> str:
 
 
 def parse_single_username(arg: str) -> str | None:
-    """Validates that arg contains exactly one valid username token (with or without leading @)."""
     tokens = [t.strip() for t in re.split(r"\s+", arg.strip()) if t.strip()]
     if len(tokens) != 1:
         return None
@@ -697,18 +696,11 @@ def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, 
         "mode": "Live",
         "options": options,
         "count": 1,
+        "resign_after": False,
     }, None
 
 
 def parse_setquest_args(arg: str) -> tuple[dict | None, str | None]:
-    """
-    Parses: !setquest <gamename> <numberOfGames> [minplayers] [nogc]
-    Examples:
-      !setquest bingo 2
-      !setquest spades 2 4
-      !setquest werewolf 1 7
-      !setquest ocho 2 nogc
-    """
     if not arg or not arg.strip():
         return None, "⚠️ Usage: !setquest <game> <games_count> [min_players] [nogc]"
 
@@ -728,8 +720,8 @@ def parse_setquest_args(arg: str) -> tuple[dict | None, str | None]:
 
     if num_games < 1 or num_games > 5:
         return None, "⚠️ Number of quest games must be between 1 and 5."
-    if explicit_players is not None and (explicit_players < 2 or explicit_players > 20):
-        return None, "⚠️ Min players must be between 2 and 20."
+    if explicit_players is not None and (explicit_players < 2 or explicit_players > 16):
+        return None, "⚠️ Min players must be between 2 and 16."
 
     min_players = infer_min_players(game_name, explicit_players)
     return {
@@ -770,6 +762,7 @@ def save_daily_quest(quest_doc: dict | None, set_by: str = "Admin") -> dict | No
 
 
 def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
+    global last_quest_run_ts
     lower = text.lower()
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
@@ -817,7 +810,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- General Member Command: !quest (max 4 times per user per day to prevent win farming) ---
+    # --- General Member Command: !quest (max 4/user/day + 55s global cooldown + auto-resign) ---
     if cmd == "quest":
         if arg:
             return "⚠️ Usage: !quest", None
@@ -835,6 +828,12 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             msg = random.choice(QUEST_NOT_IN_GC_REPLIES).format(game=g_title, games=num_games)
             return msg, None
 
+        # Global 55s cooldown check so previous quest can finish & resign before accepting another
+        elapsed = time.time() - last_quest_run_ts
+        if last_quest_run_ts > 0 and elapsed < QUEST_GLOBAL_COOLDOWN_SEC:
+            remaining_secs = int(QUEST_GLOBAL_COOLDOWN_SEC - elapsed) + 1
+            return random.choice(QUEST_COOLDOWN_REPLIES).format(secs=remaining_secs), None
+
         allowed, used_count = check_and_consume_quest_limit(sender)
         if not allowed:
             return (
@@ -843,6 +842,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
                 None,
             )
 
+        last_quest_run_ts = time.time()
         action = {
             "type": "create_game",
             "game": quest["game"],
@@ -850,15 +850,15 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             "mode": "Live",
             "options": [],
             "count": num_games,
+            "resign_after": True,
         }
         plural = "game" if num_games == 1 else "games"
         return (
-            f"🎯 Today's Quest: {g_title} ({num_games} {plural} • {min_players}P)\n"
-            f"🎮 Creating {num_games} {g_title} {plural} in GC... [{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
+            f"🎯 Today's Quest\n{g_title} ({num_games} {plural} • {min_players}P)\n"
+            f"🎮 Creating {num_games} {g_title} {plural}...[{used_count}/{DAILY_QUEST_USER_LIMIT} used]",
             action,
         )
 
-    # --- Check Daily AI Command Limit (!limit or !limit @username) ---
     if cmd == "limit":
         if arg:
             target = parse_single_username(arg)
@@ -873,7 +873,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- Stats / Top Leaderboard (!stats or !stats @username) ---
     if cmd in ("stats", "top"):
         if members_col is None:
             return "MongoDB not connected yet.", None
@@ -885,13 +884,13 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             doc = members_col.find_one({"_id": target.lower()})
             if not doc:
                 return f"No record for {target} yet.", None
-            return f" \n📊 {doc['username']}: {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time).", None
+            return f"  {doc['username']} 📊\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
 
         top_docs = list(members_col.find().sort("weekly_msgs", -1).limit(10))
         if not top_docs:
             return "No weekly messages tracked yet!", None
         board = " ♨︎ ".join(f"{i}. {d['username']} ({d.get('weekly_msgs', 0)})" for i, d in enumerate(top_docs, 1))
-        return f" Top 10 in weekly msgs:\n{board}", None
+        return f" Top 10 in weekly msgs:\n\n{board}", None
 
     if cmd == "admins":
         if arg:
@@ -935,7 +934,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         suffix = f" +{len(inactive) - 40} more" if len(inactive) > 40 else ""
         return f"📴 <{min_msgs} msg ({len(inactive)}):\n{entries}{suffix}", None
 
-    # --- Single-Target Kick Only (!kick @username) ---
     if cmd == "kick":
         if not is_admin(sender):
             return "Only admins can kick members.", None
@@ -947,7 +945,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "kick", "targets": [target]},
         )
 
-    # --- Admin-Only Accept All Friend Requests (!accfrs) ---
     if cmd == "accfrs":
         if not is_admin(sender):
             return "Only admins can trigger !accfrs.", None
@@ -958,7 +955,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             {"type": "accept_friend_requests"},
         )
 
-    # --- Admin-Only Invite All Friends to GC (!invite) ---
     if cmd == "invite":
         if not is_admin(sender):
             return "Only admins can trigger !invite.", None
@@ -1014,7 +1010,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
                 upsert=True,
             )
         return (
-            f"🌟 Game of the Day set to {format_game_summary(gotd_doc)}!\n⏰ Auto-creates every hour at N:00 IST.",
+            f"Hourly game set to {format_game_summary(gotd_doc)}🌟\n⏰ Auto-creates every hour at N:00 IST.",
             None,
         )
 
@@ -1028,7 +1024,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎 Admin cmds: !gotd, !cgame, !accfrs, !invite"
+            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -1430,7 +1426,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="term-box">
-    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30 IST (MAX 4/USER)</div>
+    <div class="sec-title">&gt; DAILY_QUEST | RESETS 05:30 IST (MAX 4/USER • 55S CD)</div>
     <div id="questStatus" class="quest-banner">[STATUS: NO QUEST SET FOR TODAY]</div>
     <div class="quest-grid">
       <input type="text" id="qGame" placeholder="GAME NAME (e.g. Bingo)">
@@ -1458,12 +1454,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="chip-group-lbl">[ADMINS LIST]</div>
     <div class="chips" id="adminChips"></div>
 
-    <div class="chip-group-lbl">[WHITELISTED / PROTECTED]</div>
+    <div class="chip-group-lbl">[WHITELISTED]</div>
     <div class="chips" id="wlChips"></div>
   </div>
 
   <div class="term-box">
-    <div class="sec-title">&gt; MEMBER_LOG | RESETS TUE 17:00 IST</div>
+    <div class="sec-title">&gt; ROSTER_LOG | RESETS TUE 17:00 IST</div>
     <div class="controls">
       <input type="text" id="searchBox" placeholder="FILTER USERNAME..." oninput="renderTable()">
       <div class="controls-row">
