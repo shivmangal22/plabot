@@ -1329,10 +1329,10 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         st_label, st_emoji, _ = REPORT_STATUS_META.get(st_key, ("Pending", "⏳", "warn"))
         note = (doc.get("admin_note") or "").strip()
         note_line = f"\n📝 Note: {note}" if note else ""
-        handler = f" (by {doc['handled_by']})" if doc.get("handled_by") else ""
+        
         return (
-            f"🔎 Report ID {doc['report_id']} • against @{doc['reported_against']}\n"
-            f"◉ Status: {st_emoji} {st_label}{handler}{note_line}",
+            f"Report ID: {doc['report_id']} 🔎 against @{doc['reported_against']}\n"
+            f"◉ Status: {st_emoji} {st_label}{note_line}",
             None,
         )
 
