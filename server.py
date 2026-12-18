@@ -1308,10 +1308,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             "updated_at": now_ts,
         })
         return (
-            f"📋 Report Filed!\n"
-            f"• ID: {report_id} | Against: {target}\n"
-            f"• Status: Pending ⏳ [{used_count}/{cur_r_limit} today]\n"
-            f"Track anytime: !checkreport {report_id}",
+            f"📋 Report Filed! • ID: {report_id} | vs: {target}\n"
+            f"◉ Status: Pending ⏳ [{used_count}/{cur_r_limit} today]\n"
+            f"Track anytime by: !checkreport {report_id}",
             None,
         )
 
@@ -1329,11 +1328,11 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         st_key = doc.get("status", "pending")
         st_label, st_emoji, _ = REPORT_STATUS_META.get(st_key, ("Pending", "⏳", "warn"))
         note = (doc.get("admin_note") or "").strip()
-        note_line = f"\n• Note: {note}" if note else ""
+        note_line = f"\n📝 Note: {note}" if note else ""
         handler = f" (by {doc['handled_by']})" if doc.get("handled_by") else ""
         return (
-            f"🔎 Report {doc['report_id']} • vs {doc['reported_against']}\n"
-            f"• Status: {st_emoji} {st_label}{handler}{note_line}",
+            f"🔎 Report ID {doc['report_id']} • against @{doc['reported_against']}\n"
+            f"◉ Status: {st_emoji} {st_label}{handler}{note_line}",
             None,
         )
 
@@ -1343,10 +1342,9 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "Only admins can view total report stats.", None
         c = get_report_counts()
         return (
-            f"📊 Reports Summary (All-Time)\n"
-            f"• Total: {c['total']} | Solved: {c['solved']} ✅\n"
-            f"• Pending: {c['pending']} ⏳ | Acting: {c['taking_action']} 🛠️\n"
-            f"• Useless / Fun: {c['useless']} 🗑️",
+            f"📊 Reports Summary (All-Time) • Total: {c['total']} | Solved: {c['solved']} ✓\n"
+            f"• Pending: {c['pending']} ⏳ | Action taken: {c['taking_action']} 🛡️\n"
+            f"• Useless / Fun: {c['useless']} 🚮",
             None,
         )
 
