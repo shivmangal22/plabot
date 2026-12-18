@@ -86,6 +86,11 @@ HOST_TIMEOUT_SEC = 12.0
 action_queue_lock = threading.Lock()
 dashboard_action_queue: deque[dict] = deque(maxlen=30)
 
+# --- Live Termux Console Log Buffer (Admin-Only) ---
+client_logs_lock = threading.Lock()
+client_logs: deque[dict] = deque(maxlen=400)
+_log_seq = 0
+
 # --- MongoDB Setup ---
 mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
 db = mongo_client["vinland_bot"] if mongo_client is not None else None
@@ -621,6 +626,17 @@ class MemberSyncPayload(BaseModel):
     is_complete: bool = True
 
 
+class LogEntry(BaseModel):
+    ts: str = ""
+    level: str = "INFO"
+    msg: str = ""
+
+
+class PushLogsPayload(BaseModel):
+    device_id: str = ""
+    logs: list[LogEntry] = []
+
+
 class RoleOpPayload(BaseModel):
     op: str
     target: str = ""
@@ -675,13 +691,13 @@ def is_on_cooldown(text: str) -> bool:
 def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
     allowed, used, ai_limit = check_and_consume_ai_limit(sender)
     if not allowed:
-        return f" Congratulations🎉\n🚫 Daily max AI limit ({ai_limit}/{ai_limit}) reached for you!\nResets at 1:30 PM IST."
+        return f" Congratulations🎉\n🚫 Daily max AI limit ({ai_limit}/{ai_limit}) reached for you!\n» Resets at 1:30PM IST."
 
     recent_context = "\n".join(chat_history)
     prompt = (
         f"You are {BOT_NAME}, a witty, formal-yet-funny, playful, cute, and mannered group chat bot in a Plato gaming GC. "
         f"You speak English only—if someone speaks another language or asks you to, reply playfully and pivot right back to English. "
-        f"Keep responses punchy (1-2 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
+        f"Keep responses punchy (2-3 short sentences max, mobile chat style, with proper emojis, no markdown formatting or hashtags). "
         f"Recent group chat context:\n{recent_context}\n\n"
         f"Task: {instruction}"
     )
@@ -735,7 +751,7 @@ def parse_single_username(arg: str) -> str | None:
 
 def parse_cgame_args(arg: str, cmd_label: str = "!cgame") -> tuple[dict | None, str | None]:
     if not arg or not arg.strip():
-        return None, f"Usage: \n{cmd_label} [game] [players]=4+ [specify other options clearly]\nExample: {cmd_label} bingo 15 Blackout"
+        return None, f"Usage: \n{cmd_label} [game] [players]=4+ [specify other options clearly]\nExample: {cmd_label} pool 4 GameType:cutthroat Scoring:trickshot"
 
     m = re.match(r"^([a-zA-Z0-9\-\s]+?)\s+(\d+)(?:\s+(.*))?$", arg.strip())
     if not m:
@@ -896,7 +912,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         return (
             f"🎯 Daily Quest Saved!\n"
             f"• Game: {saved['game'].title()} ({saved['num_games']}x • {saved['min_players']}P)\n"
-            f"• Mode: {loc_tag}(Resets 5:30 AM IST)",
+            f"• Mode: {loc_tag}(Resets 5:30AM IST)",
             None,
         )
 
@@ -972,7 +988,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             if not doc:
                 return f"No record for {target} yet.", None
             status = " (Removed)" if doc.get("in_gc") is False else ""
-            return f"  {doc['username']}{status} 📊\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
+            return f" 📊 {doc['username']}{status}\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
 
         top_docs = list(members_col.find({"in_gc": {"$ne": False}}).sort("weekly_msgs", -1).limit(10))
         if not top_docs:
@@ -1109,7 +1125,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n💎Admins: !gotd, !cgame, !accfrs, !invite"
+            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎Admins: !setquest, !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -1149,7 +1165,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
 
 
 # ==============================================================================
-# MODERN, READABLE, SECURED ADMIN COMMAND CENTER UI
+# MODERN, READABLE, SECURED ADMIN COMMAND CENTER UI + LIVE TERMUX TERMINAL
 # ==============================================================================
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -1368,6 +1384,111 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     padding: 11px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;
     display: none; z-index: 1000; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
   }
+  /* Aesthetic Hacker / Coding Terminal */
+  .term-shell {
+    background: #050a07;
+    border: 1px solid #1e3d2b;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0 40px rgba(34, 255, 119, 0.03);
+    margin-bottom: 16px;
+  }
+  .term-topbar {
+    background: #0b140f;
+    border-bottom: 1px solid #193324;
+    padding: 9px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .term-dots { display: flex; align-items: center; gap: 6px; }
+  .term-dot { width: 10px; height: 10px; border-radius: 50%; }
+  .term-dot.r { background: #ff5f56; }
+  .term-dot.y { background: #ffbd2e; }
+  .term-dot.g { background: #27c93f; box-shadow: 0 0 6px #27c93f; }
+  .term-path {
+    margin-left: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.78rem;
+    color: #5eead4;
+    letter-spacing: 0.02em;
+  }
+  .term-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    background: #08100c;
+    border-bottom: 1px solid #14281d;
+  }
+  .term-filter-btn {
+    background: transparent;
+    border: 1px solid #1f3b2c;
+    color: #7ea38e;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 0.7rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .term-filter-btn.active {
+    background: rgba(52, 211, 153, 0.16);
+    border-color: #34d399;
+    color: #6ee7b7;
+  }
+  .term-search {
+    background: #040806;
+    border: 1px solid #1c3627;
+    color: #a7f3d0;
+    padding: 4px 8px;
+    font-size: 0.76rem;
+    border-radius: 5px;
+    width: 150px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .term-body {
+    position: relative;
+    height: 360px;
+    overflow-y: auto;
+    padding: 12px 14px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.79rem;
+    line-height: 1.55;
+    background:
+      repeating-linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0) 0px,
+        rgba(0, 0, 0, 0) 2px,
+        rgba(0, 20, 10, 0.18) 3px,
+        rgba(0, 20, 10, 0.18) 4px
+      ),
+      #050a07;
+  }
+  .log-line { display: flex; gap: 8px; word-break: break-word; padding: 1px 0; }
+  .log-ts { color: #4d735e; flex-shrink: 0; }
+  .log-lvl { flex-shrink: 0; font-weight: 700; min-width: 44px; }
+  .log-lvl.INFO { color: #34d399; }
+  .log-lvl.ACT  { color: #38bdf8; }
+  .log-lvl.WARN { color: #fbbf24; }
+  .log-lvl.ERR  { color: #ff4d6d; text-shadow: 0 0 6px rgba(255, 77, 109, 0.45); }
+  .log-msg { color: #d1fae5; }
+  .log-msg.ERR { color: #ffb3c1; }
+  .log-msg.WARN { color: #fde68a; }
+  .log-msg.ACT { color: #bae6fd; }
+  .term-cursor {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    background: #34d399;
+    margin-left: 4px;
+    vertical-align: middle;
+    animation: termBlink 1s step-end infinite;
+  }
+  @keyframes termBlink { 50% { opacity: 0; } }
 </style>
 </head>
 <body>
@@ -1425,7 +1546,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <input type="text" id="searchBox" placeholder="Search username..." oninput="renderTable()">
         <div class="controls-row">
           <select id="filterSelect" onchange="renderTable()">
-            <option value="in_gc">In GC (All)</option>
+            <option value="in_gc">In GC</option>
             <option value="active">Active</option>
             <option value="inactive">Inactive</option>
             <option value="removed">Removed/Left GC</option>
@@ -1504,7 +1625,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <section id="tabAdmin" class="hidden">
     <div class="card auth-box" id="adminLoginCard">
       <div class="card-title">Admin Authentication</div>
-      <p>Enter your admin passcode to unlock remote bot actions, quest &amp; GOTD editors, limit controls, and member kick tools.</p>
+      <p>Enter your admin passcode to unlock remote bot actions, quest &amp; GOTD editors, limit controls, live logs, and member kick tools.</p>
       <div class="auth-row">
         <input type="password" id="secretInput" placeholder="Admin passcode" onkeydown="if(event.key==='Enter') loginAdmin()">
         <button class="btn" onclick="loginAdmin()">Unlock</button>
@@ -1530,6 +1651,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button class="btn btn-secondary" onclick="triggerAction('accept_friend_requests')">🤝 Accept Requests</button>
           <button class="btn btn-secondary" onclick="triggerAction('invite_all_members')">📨 Invite All</button>
           <button class="btn btn-danger" onclick="resetWeeklyNow()">🗑️ Reset Weekly</button>
+        </div>
+      </div>
+
+      <!-- LIVE TERMUX CONSOLE LOGS (HACKER TERMINAL) -->
+      <div class="term-shell">
+        <div class="term-topbar">
+          <div class="term-dots">
+            <span class="term-dot r"></span>
+            <span class="term-dot y"></span>
+            <span class="term-dot g"></span>
+            <span class="term-path">root@vinland-termux:~/bot# tail -f client.log<span class="term-cursor"></span></span>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <span id="logCountPill" style="font-size:0.72rem; color:#5eead4;" class="mono">0 lines</span>
+            <button class="term-filter-btn" onclick="copyLogs()">COPY</button>
+            <button class="term-filter-btn" style="color:#f87171; border-color:rgba(248,113,113,0.4);" onclick="clearLogs()">CLEAR</button>
+          </div>
+        </div>
+        <div class="term-controls">
+          <button class="term-filter-btn active" id="lfALL" onclick="setLogFilter('ALL')">ALL</button>
+          <button class="term-filter-btn" id="lfACT" onclick="setLogFilter('ACT')">ACTION</button>
+          <button class="term-filter-btn" id="lfWARN" onclick="setLogFilter('WARN')">WARN</button>
+          <button class="term-filter-btn" id="lfERR" onclick="setLogFilter('ERR')">ERR</button>
+          <input type="text" class="term-search" id="logSearch" placeholder="grep keyword..." oninput="renderLogs()">
+          <label style="margin-left:auto; display:flex; align-items:center; gap:5px; font-size:0.72rem; color:#7ea38e;" class="mono">
+            <input type="checkbox" id="logAutoScroll" checked style="width:auto;"> auto-scroll
+          </label>
+        </div>
+        <div class="term-body" id="termBody">
+          <div style="color:#4d735e;">[awaiting stream from Termux bridge...]</div>
         </div>
       </div>
 
@@ -1683,6 +1834,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
   let stateData = { members: [], admins: [], whitelist: [], daily_quest: null, is_admin: false };
+  let termLogs = [];
+  let lastLogId = 0;
+  let logFilter = 'ALL';
 
   function getSecret() { return localStorage.getItem('vins_secret') || ''; }
   function getHeaders() {
@@ -1695,6 +1849,66 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     clearTimeout(window._tt);
     window._tt = setTimeout(() => el.style.display = 'none', 3200);
   }
+  function escHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function setLogFilter(lvl) {
+    logFilter = lvl;
+    ['ALL', 'ACT', 'WARN', 'ERR'].forEach(k => {
+      document.getElementById('lf' + k).classList.toggle('active', k === lvl);
+    });
+    renderLogs();
+  }
+  function renderLogs() {
+    const body = document.getElementById('termBody');
+    const q = (document.getElementById('logSearch').value || '').toLowerCase().trim();
+    const filtered = termLogs.filter(l => {
+      if (logFilter !== 'ALL' && l.level !== logFilter) return false;
+      if (q && !l.msg.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    document.getElementById('logCountPill').textContent = `${filtered.length} lines`;
+    if (!filtered.length) {
+      body.innerHTML = '<div style="color:#4d735e;">[no matching console output]</div>';
+      return;
+    }
+    body.innerHTML = filtered.map(l =>
+      `<div class="log-line"><span class="log-ts">${escHtml(l.ts)}</span><span class="log-lvl ${l.level}">[${l.level}]</span><span class="log-msg ${l.level}">${escHtml(l.msg)}</span></div>`
+    ).join('');
+    if (document.getElementById('logAutoScroll').checked) {
+      body.scrollTop = body.scrollHeight;
+    }
+  }
+  async function pollLogs() {
+    if (!stateData.is_admin) return;
+    if (document.getElementById('tabAdmin').classList.contains('hidden')) return;
+    try {
+      const res = await fetch(`/api/admin/logs?since_id=${lastLogId}`, { headers: getHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.logs && data.logs.length) {
+        for (const item of data.logs) {
+          termLogs.push(item);
+          if (item.id > lastLogId) lastLogId = item.id;
+        }
+        if (termLogs.length > 400) termLogs = termLogs.slice(-400);
+        renderLogs();
+      }
+    } catch (e) {}
+  }
+  async function clearLogs() {
+    try {
+      const res = await fetch('/api/admin/logs/clear', { method: 'POST', headers: getHeaders() });
+      if (!res.ok) return toast('Access denied');
+      termLogs = [];
+      renderLogs();
+      toast('Terminal logs cleared');
+    } catch (e) { toast('Failed to clear logs'); }
+  }
+  function copyLogs() {
+    const text = termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\n');
+    navigator.clipboard.writeText(text).then(() => toast('Copied logs to clipboard'));
+  }
   function switchTab(tab) {
     document.getElementById('tabLeaderboard').classList.toggle('hidden', tab !== 'leaderboard');
     document.getElementById('tabAbout').classList.toggle('hidden', tab !== 'about');
@@ -1702,6 +1916,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('navLeaderboard').classList.toggle('active', tab === 'leaderboard');
     document.getElementById('navAbout').classList.toggle('active', tab === 'about');
     document.getElementById('navAdmin').classList.toggle('active', tab === 'admin');
+    if (tab === 'admin') pollLogs();
   }
   function updateAuthUI(authed) {
     document.getElementById('adminLoginCard').classList.toggle('hidden', authed);
@@ -1720,6 +1935,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       updateAuthUI(true);
       toast('Admin controls unlocked');
       loadData();
+      pollLogs();
     } catch (e) { toast('Failed to verify passcode'); }
   }
   function logoutAdmin() {
@@ -2007,6 +2223,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   loadData();
   setInterval(loadData, 15000);
+  setInterval(pollLogs, 2500);
 </script>
 </body>
 </html>
@@ -2274,6 +2491,45 @@ def api_admin_role(payload: RoleOpPayload, x_admin_secret: str = Header(default=
             config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": existing}})
         return {"status": "ok", "message": f"REMOVED {target} FROM WHITELIST"}
     raise HTTPException(status_code=400, detail="INVALID OPERATION")
+
+
+@app.post("/push_logs")
+def push_logs(payload: PushLogsPayload, x_bot_secret: str = Header(default="")):
+    global _log_seq
+    if BOT_SECRET and x_bot_secret != BOT_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    if payload.device_id:
+        active_host["device_id"] = payload.device_id
+        active_host["last_seen"] = time.time()
+    with client_logs_lock:
+        for entry in payload.logs:
+            _log_seq += 1
+            client_logs.append({
+                "id": _log_seq,
+                "ts": entry.ts or datetime.now(IST).strftime("%H:%M:%S"),
+                "level": (entry.level or "INFO").upper(),
+                "msg": entry.msg,
+            })
+    return {"status": "ok", "count": len(payload.logs)}
+
+
+@app.get("/api/admin/logs")
+def api_admin_logs(since_id: int = 0, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    with client_logs_lock:
+        if since_id > 0:
+            items = [item for item in client_logs if item["id"] > since_id]
+        else:
+            items = list(client_logs)
+    return {"logs": items, "total": len(client_logs)}
+
+
+@app.post("/api/admin/logs/clear")
+def api_admin_logs_clear(x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    with client_logs_lock:
+        client_logs.clear()
+    return {"status": "ok", "message": "Terminal logs cleared"}
 
 
 @app.get("/poll_actions")
