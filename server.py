@@ -100,9 +100,9 @@ HOST_TIMEOUT_SEC = 12.0
 action_queue_lock = threading.Lock()
 dashboard_action_queue: deque[dict] = deque(maxlen=30)
 
-# --- Live Termux Console Log Buffer (Admin-Only) ---
+# --- Live Termux Console Log Buffer (Admin-Only, holds 800 lines for full 450+ member scans) ---
 client_logs_lock = threading.Lock()
-client_logs: deque[dict] = deque(maxlen=400)
+client_logs: deque[dict] = deque(maxlen=800)
 _log_seq = 0
 
 # --- MongoDB Setup ---
@@ -306,7 +306,7 @@ def check_and_consume_quest_limit(username: str) -> tuple[bool, int, int]:
 
 def get_user_report_usage(username: str) -> int:
     key = username.lower().strip()
-    day_key = get_quest_day_key()  # Shares 5:30 AM IST daily reset
+    day_key = get_quest_day_key()
 
     with report_usage_lock:
         cached = report_usage_cache.get(key)
@@ -363,7 +363,6 @@ def check_and_consume_report_limit(username: str) -> tuple[bool, int, int]:
 
 
 def next_report_id() -> str:
-    """Generates a unique, human-friendly sequential report ID (e.g. RPT-1001)."""
     if config_col is None:
         return f"RPT-{int(time.time()) % 100000}"
     doc = config_col.find_one_and_update(
@@ -387,10 +386,6 @@ def normalize_report_id(raw: str) -> str:
 
 
 def parse_report_args(arg: str) -> tuple[str | None, str | None, str | None]:
-    """
-    Parses: !report [@username] reason:<text>  (also accepts issue:<text> or plain text)
-    Returns (target_username, reason_text, error_msg).
-    """
     if not arg or not arg.strip():
         return None, None, "⚠️ Usage: !report @username reason:<describe the issue>"
 
@@ -1273,7 +1268,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- Public Command: !report @username reason:<details> ---
     if cmd == "report":
         if reports_col is None:
             return "MongoDB not connected yet.", None
@@ -1314,7 +1308,6 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
-    # --- Public Command: !checkreport <report_id> ---
     if cmd == "checkreport":
         if reports_col is None:
             return "MongoDB not connected yet.", None
@@ -1329,14 +1322,13 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         st_label, st_emoji, _ = REPORT_STATUS_META.get(st_key, ("Pending", "⏳", "warn"))
         note = (doc.get("admin_note") or "").strip()
         note_line = f"\n📝 Note: {note}" if note else ""
-        
+
         return (
             f"Report ID: {doc['report_id']} 🔎 against @{doc['reported_against']}\n"
             f"◉ Status: {st_emoji} {st_label}{note_line}",
             None,
         )
 
-    # --- Admin-Only Command: !treports ---
     if cmd == "treports":
         if not is_admin(sender):
             return "Only admins can view total report stats.", None
@@ -2219,7 +2211,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           termLogs.push(item);
           if (item.id > lastLogId) lastLogId = item.id;
         }
-        if (termLogs.length > 400) termLogs = termLogs.slice(-400);
+        if (termLogs.length > 800) termLogs = termLogs.slice(-800);
         renderLogs();
       }
     } catch (e) {}
@@ -3075,7 +3067,6 @@ def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default=
         res = members_col.bulk_write(ops, ordered=False)
         inserted = res.upserted_count
 
-    # Mark anyone NOT in the full scan as removed (in_gc=False), protecting admins/whitelist
     removed_count = 0
     if payload.is_complete and len(scanned_ids) >= 200:
         cfg = get_config()
