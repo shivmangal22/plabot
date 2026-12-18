@@ -957,8 +957,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         }
         plural = "game" if num_games == 1 else "games"
         return (
-            f"🎯 Today's Quest\n{g_title} ({num_games} {plural} • {min_players}P)\n"
-            f"🎮 Creating {num_games} {g_title} {plural} • [{used_count}/{cur_q_limit} used]",
+            f"🎯 Today's Quest » {g_title} ({num_games} {plural} • {min_players}P)\n"
+            f"🎮 Creating {num_games} {g_title} {plural} • [{used_count}/{cur_q_limit} used]\n🛡️ PLEASE JOIN AND DO NOT PLAY IN FIRST TURN, I'LL RESIGN!",
             action,
         )
 
@@ -972,7 +972,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
         used = get_user_ai_usage(target)
         remaining = max(0, ai_limit - used)
         return (
-            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n• Resets daily at 1:30PM IST",
+            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n» Resets daily at 1:30PM IST",
             None,
         )
 
@@ -988,7 +988,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             if not doc:
                 return f"No record for {target} yet.", None
             status = " (Removed)" if doc.get("in_gc") is False else ""
-            return f" 📊 {doc['username']}{status}\n\n{doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
+            return f" 📊 {doc['username']}{status}\n\n» {doc.get('weekly_msgs', 0)} msgs this week ({doc.get('total_msgs', 0)} all-time)", None
 
         top_docs = list(members_col.find({"in_gc": {"$ne": False}}).sort("weekly_msgs", -1).limit(10))
         if not top_docs:
@@ -1906,7 +1906,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     } catch (e) { toast('Failed to clear logs'); }
   }
   function copyLogs() {
-    const text = termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\n');
+    const text = termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\\n');
     navigator.clipboard.writeText(text).then(() => toast('Copied logs to clipboard'));
   }
   function switchTab(tab) {
