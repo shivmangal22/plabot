@@ -29,6 +29,7 @@ GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 DEFAULT_DAILY_AI_LIMIT = 40
 DEFAULT_DAILY_QUEST_USER_LIMIT = 4
 DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC = 90.0
+DEFAULT_DAILY_REPORT_USER_LIMIT = 3
 
 MAX_MSG_CHARS = 250
 MAX_LINE_BREAKS = 3
@@ -70,6 +71,19 @@ QUEST_COOLDOWN_REPLIES = [
     "😅 Easy there! Previous quest is still in progress—give me {secs}s to resign and cool down.",
 ]
 
+INVALID_REPORT_REPLIES = [
+    "🔍 Hmm, '{rid}' doesn't exist in my report list! Double-check that Report ID (e.g. RPT-1001) and try again.",
+    "🕵️ I dug through the archives for '{rid}' and found nothing! Check the ID/number and give it another shot.",
+    "🙃 Nice try, detective—'{rid}' isn't a real Report ID! Copy it carefully from your !report confirmation.",
+]
+
+REPORT_STATUS_META = {
+    "pending": ("Pending", "⏳", "warn"),
+    "taking_action": ("Taking Action", "🛠️", "info"),
+    "solved": ("Solved / Action Taken", "✅", "ok"),
+    "useless": ("Useless / For Fun", "🗑️", "rem"),
+}
+
 GAME_MIN_PLAYERS_DEFAULTS = {
     "Rock Cards": 3,
     "werewolf": 7,
@@ -96,6 +110,7 @@ mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
 db = mongo_client["vinland_bot"] if mongo_client is not None else None
 config_col = db["config"] if db is not None else None
 members_col = db["members"] if db is not None else None
+reports_col = db["reports"] if db is not None else None
 
 DEFAULT_ADMINS = ["S_a_n_g_e_e", "Malloc", "VinlandBot"]
 
@@ -114,6 +129,10 @@ ai_usage_cache: dict[str, tuple[str, int]] = {}
 # --- Per-User Daily !quest Usage Cache (synced with MongoDB, resets 5:30 AM IST) ---
 quest_usage_lock = threading.Lock()
 quest_usage_cache: dict[str, tuple[str, int]] = {}
+
+# --- Per-User Daily !report Usage Cache (synced with MongoDB, resets 5:30 AM IST) ---
+report_usage_lock = threading.Lock()
+report_usage_cache: dict[str, tuple[str, int]] = {}
 
 
 def enqueue_dashboard_action(action: dict):
@@ -146,14 +165,15 @@ def infer_min_players(game_name: str, explicit_players: int | None = None) -> in
     return 2
 
 
-def get_runtime_limits(cfg: dict | None = None) -> tuple[int, int, float, bool]:
+def get_runtime_limits(cfg: dict | None = None) -> tuple[int, int, float, int, bool]:
     if cfg is None:
         cfg = get_config()
     ai_lim = int(cfg.get("daily_ai_limit", DEFAULT_DAILY_AI_LIMIT))
     q_lim = int(cfg.get("daily_quest_user_limit", DEFAULT_DAILY_QUEST_USER_LIMIT))
     q_cd = float(cfg.get("quest_global_cooldown_sec", DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC))
+    r_lim = int(cfg.get("daily_report_user_limit", DEFAULT_DAILY_REPORT_USER_LIMIT))
     maintenance = bool(cfg.get("maintenance_mode", False))
-    return ai_lim, q_lim, q_cd, maintenance
+    return ai_lim, q_lim, q_cd, r_lim, maintenance
 
 
 def get_ai_quota_day_key() -> str:
@@ -189,7 +209,7 @@ def get_user_ai_usage(username: str) -> int:
 
 
 def check_and_consume_ai_limit(username: str) -> tuple[bool, int, int]:
-    ai_limit, _, _, _ = get_runtime_limits()
+    ai_limit, _, _, _, _ = get_runtime_limits()
     key = username.lower().strip()
     day_key = get_ai_quota_day_key()
     current_used = get_user_ai_usage(username)
@@ -247,7 +267,7 @@ def get_user_quest_usage(username: str) -> int:
 
 
 def check_and_consume_quest_limit(username: str) -> tuple[bool, int, int]:
-    _, q_limit, _, _ = get_runtime_limits()
+    _, q_limit, _, _, _ = get_runtime_limits()
     key = username.lower().strip()
     day_key = get_quest_day_key()
     current_used = get_user_quest_usage(username)
@@ -282,6 +302,130 @@ def check_and_consume_quest_limit(username: str) -> tuple[bool, int, int]:
             print("Quest limit MongoDB update error:", e)
 
     return True, new_used, q_limit
+
+
+def get_user_report_usage(username: str) -> int:
+    key = username.lower().strip()
+    day_key = get_quest_day_key()  # Shares 5:30 AM IST daily reset
+
+    with report_usage_lock:
+        cached = report_usage_cache.get(key)
+        if cached and cached[0] == day_key:
+            return cached[1]
+
+    used = 0
+    if members_col is not None:
+        doc = members_col.find_one({"_id": key}, {"report_day_key": 1, "report_daily_used": 1})
+        if doc and doc.get("report_day_key") == day_key:
+            used = int(doc.get("report_daily_used", 0))
+
+    with report_usage_lock:
+        report_usage_cache[key] = (day_key, used)
+    return used
+
+
+def check_and_consume_report_limit(username: str) -> tuple[bool, int, int]:
+    _, _, _, r_limit, _ = get_runtime_limits()
+    key = username.lower().strip()
+    day_key = get_quest_day_key()
+    current_used = get_user_report_usage(username)
+
+    if current_used >= r_limit:
+        return False, current_used, r_limit
+
+    new_used = current_used + 1
+    with report_usage_lock:
+        report_usage_cache[key] = (day_key, new_used)
+
+    if members_col is not None:
+        try:
+            members_col.update_one(
+                {"_id": key},
+                {
+                    "$set": {
+                        "username": username,
+                        "report_day_key": day_key,
+                        "report_daily_used": new_used,
+                        "in_gc": True,
+                    },
+                    "$setOnInsert": {
+                        "weekly_msgs": 0,
+                        "total_msgs": 0,
+                        "last_seen": time.time(),
+                    },
+                },
+                upsert=True,
+            )
+        except Exception as e:
+            print("Report limit MongoDB update error:", e)
+
+    return True, new_used, r_limit
+
+
+def next_report_id() -> str:
+    """Generates a unique, human-friendly sequential report ID (e.g. RPT-1001)."""
+    if config_col is None:
+        return f"RPT-{int(time.time()) % 100000}"
+    doc = config_col.find_one_and_update(
+        {"_id": "bot_config"},
+        {"$inc": {"report_seq": 1}},
+        upsert=True,
+        return_document=True,
+    )
+    seq = int((doc or {}).get("report_seq", 1001))
+    if seq < 1001:
+        seq = 1001
+        config_col.update_one({"_id": "bot_config"}, {"$set": {"report_seq": seq}})
+    return f"RPT-{seq}"
+
+
+def normalize_report_id(raw: str) -> str:
+    s = (raw or "").strip().upper().lstrip("#")
+    if s.isdigit():
+        return f"RPT-{s}"
+    return s
+
+
+def parse_report_args(arg: str) -> tuple[str | None, str | None, str | None]:
+    """
+    Parses: !report [@username] reason:<text>  (also accepts issue:<text> or plain text)
+    Returns (target_username, reason_text, error_msg).
+    """
+    if not arg or not arg.strip():
+        return None, None, "⚠️ Usage: !report @username reason:<describe the issue>"
+
+    m = re.match(
+        r"^@?([a-zA-Z0-9_.\-]+)\s+(?:(?:reason|issue)\s*:\s*)?(.+)$",
+        arg.strip(),
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return None, None, "⚠️ Usage: !report @username reason:<describe the issue>"
+
+    target = m.group(1).strip()
+    reason = m.group(2).strip()
+    if len(reason) < 6:
+        return None, None, "⚠️ Please write a short, clear reason (at least 6 characters)."
+    if len(reason) > 220:
+        reason = reason[:220]
+    return target, reason, None
+
+
+def get_report_counts() -> dict:
+    if reports_col is None:
+        return {"total": 0, "pending": 0, "taking_action": 0, "solved": 0, "useless": 0}
+    total = reports_col.count_documents({})
+    pending = reports_col.count_documents({"status": "pending"})
+    taking_action = reports_col.count_documents({"status": "taking_action"})
+    solved = reports_col.count_documents({"status": "solved"})
+    useless = reports_col.count_documents({"status": "useless"})
+    return {
+        "total": total,
+        "pending": pending,
+        "taking_action": taking_action,
+        "solved": solved,
+        "useless": useless,
+    }
 
 
 def paginate_reply(raw_text: str) -> list[str]:
@@ -396,6 +540,8 @@ def ensure_db_initialized_and_check_reset():
             "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
             "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
             "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+            "daily_report_user_limit": DEFAULT_DAILY_REPORT_USER_LIMIT,
+            "report_seq": 1000,
             "maintenance_mode": False,
         })
         return
@@ -411,7 +557,9 @@ def ensure_db_initialized_and_check_reset():
         updates["last_quest_reset_ts"] = latest_quest_boundary
         with quest_usage_lock:
             quest_usage_cache.clear()
-        print("Daily quest & user !quest counters reset for 5:30 AM IST!")
+        with report_usage_lock:
+            report_usage_cache.clear()
+        print("Daily quest, !quest & !report counters reset for 5:30 AM IST!")
 
     if updates:
         config_col.update_one({"_id": "bot_config"}, {"$set": updates})
@@ -558,6 +706,7 @@ def get_config() -> dict:
             "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
             "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
             "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+            "daily_report_user_limit": DEFAULT_DAILY_REPORT_USER_LIMIT,
             "maintenance_mode": False,
         }
     ensure_db_initialized_and_check_reset()
@@ -568,6 +717,7 @@ def get_config() -> dict:
         "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
         "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
         "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
+        "daily_report_user_limit": DEFAULT_DAILY_REPORT_USER_LIMIT,
         "maintenance_mode": False,
     }
 
@@ -659,6 +809,7 @@ class SettingsPayload(BaseModel):
     daily_ai_limit: int = DEFAULT_DAILY_AI_LIMIT
     daily_quest_user_limit: int = DEFAULT_DAILY_QUEST_USER_LIMIT
     quest_global_cooldown_sec: float = DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC
+    daily_report_user_limit: int = DEFAULT_DAILY_REPORT_USER_LIMIT
     maintenance_mode: bool = False
 
 
@@ -675,6 +826,13 @@ class ResetLimitsPayload(BaseModel):
     scope: str = "user"
     target: str = ""
     kind: str = "both"
+
+
+class ReportUpdatePayload(BaseModel):
+    report_id: str
+    status: str  # "pending", "taking_action", "solved", "useless"
+    admin_note: str = ""
+    handled_by: str = "Dashboard Admin"
 
 
 def is_on_cooldown(text: str) -> bool:
@@ -865,7 +1023,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     global last_quest_run_ts
     lower = text.lower()
     cfg = get_config()
-    ai_limit, q_limit, q_cooldown, maintenance = get_runtime_limits(cfg)
+    ai_limit, q_limit, q_cooldown, r_limit, maintenance = get_runtime_limits(cfg)
 
     if any(f"@{alias}" in lower for alias in BOT_ALIASES) and not text.startswith(PREFIX):
         if maintenance and not is_admin(sender):
@@ -1115,6 +1273,83 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             None,
         )
 
+    # --- Public Command: !report @username reason:<details> ---
+    if cmd == "report":
+        if reports_col is None:
+            return "MongoDB not connected yet.", None
+        target, reason, err = parse_report_args(arg)
+        if err:
+            return err, None
+        if target.lower() == sender.lower():
+            return "🙃 You can't report yourself! Save your reports for actual rule-breakers.", None
+        if target.lower() == "vinlandbot":
+            return "🤖 Bold move reporting me! Nice try, I'm immune to snitching.", None
+
+        allowed, used_count, cur_r_limit = check_and_consume_report_limit(sender)
+        if not allowed:
+            return (
+                f"🚫 Daily report limit reached ({cur_r_limit}/{cur_r_limit}) for you, {sender}!\n"
+                f"» Resets at 5:30AM IST.",
+                None,
+            )
+
+        report_id = next_report_id()
+        now_ts = time.time()
+        reports_col.insert_one({
+            "_id": report_id,
+            "report_id": report_id,
+            "reported_by": sender,
+            "reported_against": target,
+            "reason": reason,
+            "status": "pending",
+            "admin_note": "",
+            "handled_by": "",
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        })
+        return (
+            f"📋 Report Filed!\n"
+            f"• ID: {report_id} | Against: {target}\n"
+            f"• Status: Pending ⏳ [{used_count}/{cur_r_limit} today]\n"
+            f"Track anytime: !checkreport {report_id}",
+            None,
+        )
+
+    # --- Public Command: !checkreport <report_id> ---
+    if cmd == "checkreport":
+        if reports_col is None:
+            return "MongoDB not connected yet.", None
+        if not arg:
+            return "⚠️ Usage: !checkreport <report_id>\nExample: !checkreport RPT-1001", None
+        rid = normalize_report_id(arg)
+        doc = reports_col.find_one({"_id": rid})
+        if not doc:
+            return random.choice(INVALID_REPORT_REPLIES).format(rid=arg.strip()), None
+
+        st_key = doc.get("status", "pending")
+        st_label, st_emoji, _ = REPORT_STATUS_META.get(st_key, ("Pending", "⏳", "warn"))
+        note = (doc.get("admin_note") or "").strip()
+        note_line = f"\n• Note: {note}" if note else ""
+        handler = f" (by {doc['handled_by']})" if doc.get("handled_by") else ""
+        return (
+            f"🔎 Report {doc['report_id']} • vs {doc['reported_against']}\n"
+            f"• Status: {st_emoji} {st_label}{handler}{note_line}",
+            None,
+        )
+
+    # --- Admin-Only Command: !treports ---
+    if cmd == "treports":
+        if not is_admin(sender):
+            return "Only admins can view total report stats.", None
+        c = get_report_counts()
+        return (
+            f"📊 Reports Summary (All-Time)\n"
+            f"• Total: {c['total']} | Solved: {c['solved']} ✅\n"
+            f"• Pending: {c['pending']} ⏳ | Acting: {c['taking_action']} 🛠️\n"
+            f"• Useless / Fun: {c['useless']} 🗑️",
+            None,
+        )
+
     if cmd in BOT_ALIASES:
         if not arg:
             return ask_gemini(sender, f"{sender} called your name in chat. Drop a flirty, witty one-liner."), None
@@ -1125,7 +1360,8 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n💎Admins: !setquest, !gotd, !cgame, !accfrs, !invite"
+            "!quest, !report, !checkreport, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n"
+            "💎Admins: !treports, !setquest, !gotd, !cgame, !accfrs, !invite"
         ), None
 
     if cmd == "ai":
@@ -1293,9 +1529,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .limits-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 8px;
     margin-bottom: 10px;
+  }
+  @media (min-width: 720px) {
+    .limits-grid { grid-template-columns: repeat(4, 1fr); }
   }
   .btn {
     background: var(--accent); color: #062116; border: 1px solid var(--accent);
@@ -1581,13 +1820,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <div class="card-title" style="margin-bottom:6px;">About Vinland AI</div>
       <p style="color:var(--text-muted); font-size:0.88rem; margin-bottom:14px;">
-        Vinland AI is a custom group chat assistant built for the Vinland Plato community. It tracks weekly message activity, helps members complete daily Plato quests automatically, and brings witty AI banter, roasts, and ship scores directly into chat.
+        Vinland AI is a custom group chat assistant built for the Vinland Plato community. It tracks weekly message activity, helps members complete daily Plato quests automatically, lets players report rule-breakers with live tracking IDs, and brings witty AI banter, roasts, and ship scores directly into chat.
       </p>
       <div class="card-title" style="margin-bottom:10px;">Public Commands</div>
       <div class="cmd-grid">
         <div class="cmd-item">
           <div class="cmd-syntax mono">!quest</div>
           <div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div>
+        </div>
+        <div class="cmd-item">
+          <div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div>
+          <div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div>
+        </div>
+        <div class="cmd-item">
+          <div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div>
+          <div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div>
         </div>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!top / !stats [@user]</div>
@@ -1625,7 +1872,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <section id="tabAdmin" class="hidden">
     <div class="card auth-box" id="adminLoginCard">
       <div class="card-title">Admin Authentication</div>
-      <p>Enter your admin passcode to unlock remote bot actions, quest &amp; GOTD editors, limit controls, live logs, and member kick tools.</p>
+      <p>Enter your admin passcode to unlock remote bot actions, reports queue, quest &amp; GOTD editors, limit controls, live logs, and member kick tools.</p>
       <div class="auth-row">
         <input type="password" id="secretInput" placeholder="Admin passcode" onkeydown="if(event.key==='Enter') loginAdmin()">
         <button class="btn" onclick="loginAdmin()">Unlock</button>
@@ -1765,16 +2012,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="limits-grid">
             <div class="field">
-              <label class="field-label" for="setAiLim">AI / Day </label>
-              <input type="number" id="setAiLim" min="1" max="50" placeholder="40">
+              <label class="field-label" for="setAiLim">AI / Day</label>
+              <input type="number" id="setAiLim" min="1" max="200" placeholder="40">
             </div>
             <div class="field">
-              <label class="field-label" for="setQuestLim">Quest / Day </label>
-              <input type="number" id="setQuestLim" min="1" max="5" placeholder="4">
+              <label class="field-label" for="setQuestLim">Quest / Day</label>
+              <input type="number" id="setQuestLim" min="1" max="20" placeholder="4">
             </div>
             <div class="field">
-              <label class="field-label" for="setQuestCd">Quest CD (sec)</label>
-              <input type="number" id="setQuestCd" min="60" max="300" placeholder="90">
+              <label class="field-label" for="setQuestCd">Quest CD (s)</label>
+              <input type="number" id="setQuestCd" min="15" max="300" placeholder="90">
+            </div>
+            <div class="field">
+              <label class="field-label" for="setReportLim">Reports / Day</label>
+              <input type="number" id="setReportLim" min="1" max="20" placeholder="3">
             </div>
           </div>
           <div class="form-row">
@@ -1790,25 +2041,61 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- RESET LIMITS & ACCESS CONTROL -->
+      <!-- RESET LIMITS -->
       <div class="card">
         <div class="card-header">
           <div>
             <div class="card-title">Reset Daily User Limits</div>
-            <div class="card-sub">Clears daily !ai and/or !quest usage counters</div>
+            <div class="card-sub">Clears daily !ai, !quest, and/or !report usage counters</div>
           </div>
         </div>
         <div class="form-row">
           <input type="text" id="resetUser" placeholder="Username (leave blank for ALL users)">
           <select id="resetKind">
+            <option value="all">AI + Quest + Report Limits</option>
             <option value="both">AI + Quest Limits</option>
             <option value="ai">AI Limit Only</option>
             <option value="quest">Quest Limit Only</option>
+            <option value="report">Report Limit Only</option>
           </select>
           <button class="btn btn-amber" onclick="resetLimits()">Reset Limits</button>
         </div>
       </div>
 
+      <!-- PLAYER REPORTS QUEUE -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Player Reports Queue</div>
+            <div class="card-sub" id="reportsMeta">Loading reports...</div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <select id="reportFilter" onchange="renderReports()" style="width:auto; padding:6px 10px; font-size:0.8rem;">
+              <option value="all">All Reports</option>
+              <option value="pending">Pending</option>
+              <option value="taking_action">Taking Action</option>
+              <option value="solved">Solved</option>
+              <option value="useless">Useless / Fun</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" onclick="loadReports()">Refresh</button>
+          </div>
+        </div>
+        <div class="table-scroll" style="max-height:360px;">
+          <table>
+            <thead>
+              <tr>
+                <th class="sticky-col">ID</th>
+                <th>Report Against</th>
+                <th>When Filed</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="reportRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ACCESS CONTROL -->
       <div class="card">
         <div class="card-header">
           <div>
@@ -1830,6 +2117,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 </div>
 
+<!-- REPORT DETAIL MODAL -->
+<div id="reportModal" class="hidden" onclick="if(event.target===this) closeReportModal()" style="position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:999; display:flex; align-items:center; justify-content:center; padding:16px;">
+  <div class="card" style="width:100%; max-width:520px; margin:0; border-color:var(--border-strong);">
+    <div class="card-header">
+      <div>
+        <div class="card-title mono" id="rmId">RPT-0000</div>
+        <div class="card-sub" id="rmTime">Filed --</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="closeReportModal()">Close</button>
+    </div>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;">
+      <div class="cmd-item">
+        <div class="field-label">Reported Against</div>
+        <div id="rmAgainst" style="font-weight:700; color:var(--red);">--</div>
+      </div>
+      <div class="cmd-item">
+        <div class="field-label">Reported By</div>
+        <div id="rmBy" style="font-weight:700; color:var(--text);">--</div>
+      </div>
+    </div>
+    <div class="cmd-item" style="margin-bottom:12px;">
+      <div class="field-label" style="margin-bottom:4px;">Reason / Issue</div>
+      <div id="rmReason" style="white-space:pre-wrap; word-break:break-word; color:var(--text);">--</div>
+    </div>
+    <div class="field" style="margin-bottom:12px;">
+      <label class="field-label" for="rmNote">Admin Note / Action Taken (visible in !checkreport)</label>
+      <input type="text" id="rmNote" placeholder="e.g. Warned in GC / Kicked for spam">
+    </div>
+    <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin-bottom:10px;">
+      <button class="btn btn-amber btn-sm" onclick="updateReportStatus('taking_action')">🛠️ Taking Action</button>
+      <button class="btn btn-sm" onclick="updateReportStatus('solved')">✅ Mark Solved</button>
+      <button class="btn btn-secondary btn-sm" onclick="updateReportStatus('pending')">⏳ Back to Pending</button>
+      <button class="btn btn-danger btn-sm" onclick="updateReportStatus('useless')">🗑️ Useless / Fun</button>
+    </div>
+    <div style="display:flex; justify-content:space-between; gap:8px; border-top:1px solid var(--border); padding-top:10px;">
+      <button class="btn btn-danger btn-sm" onclick="kickFromReport()">👢 Kick Reported User</button>
+      <button class="btn btn-secondary btn-sm" onclick="deleteActiveReport()" style="color:var(--red);">Delete Report</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <script>
@@ -1837,6 +2165,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   let termLogs = [];
   let lastLogId = 0;
   let logFilter = 'ALL';
+  let reportsData = [];
+  let activeReport = null;
 
   function getSecret() { return localStorage.getItem('vins_secret') || ''; }
   function getHeaders() {
@@ -1909,6 +2239,93 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const text = termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\\n');
     navigator.clipboard.writeText(text).then(() => toast('Copied logs to clipboard'));
   }
+  function reportBadgeHtml(st) {
+    if (st === 'solved') return '<span class="badge wl">Solved</span>';
+    if (st === 'taking_action') return '<span class="badge adm">Taking Action</span>';
+    if (st === 'useless') return '<span class="badge rem">Useless / Fun</span>';
+    return '<span class="badge idle">Pending</span>';
+  }
+  async function loadReports() {
+    if (!stateData.is_admin) return;
+    try {
+      const res = await fetch('/api/admin/reports', { headers: getHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      reportsData = data.reports || [];
+      const c = data.counts || {};
+      document.getElementById('reportsMeta').textContent =
+        `Total: ${c.total || 0} • Pending: ${c.pending || 0} • Acting: ${c.taking_action || 0} • Solved: ${c.solved || 0} • Useless: ${c.useless || 0}`;
+      renderReports();
+    } catch (e) {}
+  }
+  function renderReports() {
+    const f = document.getElementById('reportFilter').value;
+    const list = reportsData.filter(r => f === 'all' || r.status === f);
+    const tbody = document.getElementById('reportRows');
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted);">No reports found</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(r => `
+      <tr style="cursor:pointer;" onclick="openReportModal('${r.report_id}')">
+        <td class="sticky-col mono" style="color:var(--accent); font-weight:700;">${escHtml(r.report_id)}</td>
+        <td><strong>${escHtml(r.reported_against)}</strong></td>
+        <td style="color:var(--text-muted);">${timeAgo(r.created_at)}</td>
+        <td>${reportBadgeHtml(r.status)}</td>
+      </tr>
+    `).join('');
+  }
+  function openReportModal(rid) {
+    const doc = reportsData.find(r => r.report_id === rid);
+    if (!doc) return;
+    activeReport = doc;
+    document.getElementById('rmId').textContent = doc.report_id;
+    document.getElementById('rmTime').textContent = `Filed ${timeAgo(doc.created_at)}${doc.handled_by ? ' • Last updated by ' + doc.handled_by : ''}`;
+    document.getElementById('rmAgainst').textContent = doc.reported_against;
+    document.getElementById('rmBy').textContent = doc.reported_by;
+    document.getElementById('rmReason').textContent = doc.reason;
+    document.getElementById('rmNote').value = doc.admin_note || '';
+    document.getElementById('reportModal').classList.remove('hidden');
+  }
+  function closeReportModal() {
+    document.getElementById('reportModal').classList.add('hidden');
+    activeReport = null;
+  }
+  async function updateReportStatus(status) {
+    if (!activeReport) return;
+    const admin_note = document.getElementById('rmNote').value.trim();
+    try {
+      const res = await fetch('/api/admin/reports/update', {
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify({ report_id: activeReport.report_id, status, admin_note })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Update failed');
+      toast(data.message || 'Report updated');
+      closeReportModal();
+      loadReports();
+    } catch (e) { toast('Failed to update report'); }
+  }
+  function kickFromReport() {
+    if (!activeReport) return;
+    kickUser(activeReport.reported_against);
+  }
+  async function deleteActiveReport() {
+    if (!activeReport) return;
+    if (!confirm(`Permanently delete ${activeReport.report_id}?`)) return;
+    try {
+      const res = await fetch(`/api/admin/reports/${encodeURIComponent(activeReport.report_id)}`, {
+        method: 'DELETE',
+        headers: getHeaders()
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Delete failed');
+      toast(data.message || 'Report deleted');
+      closeReportModal();
+      loadReports();
+    } catch (e) { toast('Failed to delete report'); }
+  }
   function switchTab(tab) {
     document.getElementById('tabLeaderboard').classList.toggle('hidden', tab !== 'leaderboard');
     document.getElementById('tabAbout').classList.toggle('hidden', tab !== 'about');
@@ -1916,7 +2333,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('navLeaderboard').classList.toggle('active', tab === 'leaderboard');
     document.getElementById('navAbout').classList.toggle('active', tab === 'about');
     document.getElementById('navAdmin').classList.toggle('active', tab === 'admin');
-    if (tab === 'admin') pollLogs();
+    if (tab === 'admin') {
+      pollLogs();
+      loadReports();
+    }
   }
   function updateAuthUI(authed) {
     document.getElementById('adminLoginCard').classList.toggle('hidden', authed);
@@ -2010,8 +2430,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('setAiLim').value = data.daily_ai_limit;
         document.getElementById('setQuestLim').value = data.daily_quest_user_limit;
         document.getElementById('setQuestCd').value = data.quest_global_cooldown_sec;
+        document.getElementById('setReportLim').value = data.daily_report_user_limit || 3;
         document.getElementById('setMaint').value = String(Boolean(data.maintenance_mode));
         renderChips();
+        loadReports();
       }
       renderTable();
     } catch (e) { toast('Failed to refresh dashboard'); }
@@ -2114,11 +2536,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const daily_ai_limit = parseInt(document.getElementById('setAiLim').value || '40', 10);
     const daily_quest_user_limit = parseInt(document.getElementById('setQuestLim').value || '4', 10);
     const quest_global_cooldown_sec = parseFloat(document.getElementById('setQuestCd').value || '90');
+    const daily_report_user_limit = parseInt(document.getElementById('setReportLim').value || '3', 10);
     const maintenance_mode = document.getElementById('setMaint').value === 'true';
     try {
       const res = await fetch('/api/admin/settings', {
         method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ daily_ai_limit, daily_quest_user_limit, quest_global_cooldown_sec, maintenance_mode })
+        body: JSON.stringify({ daily_ai_limit, daily_quest_user_limit, quest_global_cooldown_sec, daily_report_user_limit, maintenance_mode })
       });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Access denied');
@@ -2259,7 +2682,7 @@ def api_admin_verify(x_admin_secret: str = Header(default="")):
 def api_dashboard(x_admin_secret: str = Header(default="")):
     cfg = get_config()
     authed = is_valid_admin_secret(x_admin_secret)
-    ai_lim, q_lim, q_cd, maint = get_runtime_limits(cfg)
+    ai_lim, q_lim, q_cd, r_lim, maint = get_runtime_limits(cfg)
     ai_day = get_ai_quota_day_key()
     q_day = get_quest_day_key()
 
@@ -2304,6 +2727,8 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
         "daily_ai_limit": ai_lim,
         "daily_quest_user_limit": q_lim,
         "quest_global_cooldown_sec": q_cd,
+        "daily_report_user_limit": r_lim,
+        "report_counts": get_report_counts(),
         "maintenance_mode": maint,
         "last_member_sync_ts": cfg.get("last_member_sync_ts", 0.0),
         "last_member_sync_stats": cfg.get("last_member_sync_stats", {}),
@@ -2368,6 +2793,7 @@ def api_admin_settings(payload: SettingsPayload, x_admin_secret: str = Header(de
                 "daily_ai_limit": max(1, min(200, payload.daily_ai_limit)),
                 "daily_quest_user_limit": max(1, min(20, payload.daily_quest_user_limit)),
                 "quest_global_cooldown_sec": max(15.0, min(300.0, payload.quest_global_cooldown_sec)),
+                "daily_report_user_limit": max(1, min(20, payload.daily_report_user_limit)),
                 "maintenance_mode": bool(payload.maintenance_mode),
             }
         },
@@ -2382,31 +2808,40 @@ def api_admin_reset_limits(payload: ResetLimitsPayload, x_admin_secret: str = He
     if members_col is None:
         raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
     unset_fields = {}
-    if payload.kind in ("ai", "both"):
+    if payload.kind in ("ai", "both", "all"):
         unset_fields["ai_daily_used"] = 0
         unset_fields["ai_day_key"] = ""
-    if payload.kind in ("quest", "both"):
+    if payload.kind in ("quest", "both", "all"):
         unset_fields["quest_daily_used"] = 0
         unset_fields["quest_day_key"] = ""
+    if payload.kind in ("report", "all"):
+        unset_fields["report_daily_used"] = 0
+        unset_fields["report_day_key"] = ""
 
     if payload.scope == "all" or not payload.target.strip():
         members_col.update_many({}, {"$set": unset_fields})
-        if payload.kind in ("ai", "both"):
+        if payload.kind in ("ai", "both", "all"):
             with ai_usage_lock:
                 ai_usage_cache.clear()
-        if payload.kind in ("quest", "both"):
+        if payload.kind in ("quest", "both", "all"):
             with quest_usage_lock:
                 quest_usage_cache.clear()
+        if payload.kind in ("report", "all"):
+            with report_usage_lock:
+                report_usage_cache.clear()
         return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for ALL users"}
 
     key = payload.target.lstrip("@").strip().lower()
     members_col.update_one({"_id": key}, {"$set": unset_fields})
-    if payload.kind in ("ai", "both"):
+    if payload.kind in ("ai", "both", "all"):
         with ai_usage_lock:
             ai_usage_cache.pop(key, None)
-    if payload.kind in ("quest", "both"):
+    if payload.kind in ("quest", "both", "all"):
         with quest_usage_lock:
             quest_usage_cache.pop(key, None)
+    if payload.kind in ("report", "all"):
+        with report_usage_lock:
+            report_usage_cache.pop(key, None)
     return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for {payload.target}"}
 
 
@@ -2491,6 +2926,52 @@ def api_admin_role(payload: RoleOpPayload, x_admin_secret: str = Header(default=
             config_col.update_one({"_id": "bot_config"}, {"$pull": {"whitelist": existing}})
         return {"status": "ok", "message": f"REMOVED {target} FROM WHITELIST"}
     raise HTTPException(status_code=400, detail="INVALID OPERATION")
+
+
+@app.get("/api/admin/reports")
+def api_admin_reports(x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if reports_col is None:
+        return {"reports": [], "counts": get_report_counts()}
+    docs = list(reports_col.find({}, {"_id": 0}).sort("created_at", -1).limit(300))
+    return {"reports": docs, "counts": get_report_counts()}
+
+
+@app.post("/api/admin/reports/update")
+def api_admin_reports_update(payload: ReportUpdatePayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if reports_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    if payload.status not in REPORT_STATUS_META:
+        raise HTTPException(status_code=400, detail="INVALID REPORT STATUS")
+    rid = normalize_report_id(payload.report_id)
+    res = reports_col.update_one(
+        {"_id": rid},
+        {
+            "$set": {
+                "status": payload.status,
+                "admin_note": payload.admin_note.strip()[:250],
+                "handled_by": (payload.handled_by or "Dashboard").strip()[:40],
+                "updated_at": time.time(),
+            }
+        },
+    )
+    if res.matched_count == 0:
+        raise HTTPException(status_code=404, detail="REPORT NOT FOUND")
+    label = REPORT_STATUS_META[payload.status][0]
+    return {"status": "ok", "message": f"{rid} marked as {label}"}
+
+
+@app.delete("/api/admin/reports/{report_id}")
+def api_admin_reports_delete(report_id: str, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if reports_col is None:
+        raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
+    rid = normalize_report_id(report_id)
+    res = reports_col.delete_one({"_id": rid})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="REPORT NOT FOUND")
+    return {"status": "ok", "message": f"Deleted {rid}"}
 
 
 @app.post("/push_logs")
