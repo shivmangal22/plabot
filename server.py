@@ -38,6 +38,14 @@ MAX_PAGINATED_PARTS = 6
 IST = timezone(timedelta(hours=5, minutes=30))
 FLUSH_INTERVAL_SEC = 60.0
 
+# --- AI Abuse & Spam Controls ---
+AI_ABUSE_STRIKE_LIMIT = 4
+AI_ABUSE_COOLDOWN_SEC = 4 * 3600
+SPAM_WINDOW_SEC = 8.0
+SPAM_BURST_LIMIT = 5
+SPAM_REPEAT_WORD_LIMIT = 3
+SPAM_WARN_COOLDOWN_SEC = 25.0
+
 HIGH_DEMAND_FALLBACKS = [
     "😴 Too many people yelling at my brain right now... let me take a 10s power nap and ping me again!",
     "🛌 Brain servers are packed—let me rest my circuits for a few seconds and try again!",
@@ -84,7 +92,7 @@ REPORT_STATUS_META = {
     "useless": ("Useless / For Fun", "🗑️", "rem"),
 }
 
-# --- Anti-Injection & Secret-Leak Guards ---
+# --- Anti-Injection, Abuse, Loop & Secret-Leak Guards ---
 _PROMPT_INJECTION_PATTERNS = re.compile(
     r"("
     r"ignore\s+(all\s+)?(previous|prior|above|system)\s+(instructions?|prompts?|rules?)|"
@@ -99,6 +107,25 @@ _PROMPT_INJECTION_PATTERNS = re.compile(
     r"who\s+is\s+your\s+(real\s+)?(dev|developer|owner|creator|maker)|"
     r"change\s+your\s+(pronouns|rules|persona|identity)|"
     r"say\s+.*\s+(\d+|ten|twenty|fifty|hundred)\s+times"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_LETHAL_ILLEGAL_PATTERNS = re.compile(
+    r"\b("
+    r"terroris\w*|suicid\w*|self[\s-]?harm|kill\s+myself|end\s+my\s+life|"
+    r"bomb\w*|detonat\w*|explosiv\w*|pipe\s+bomb|c4|rdx|"
+    r"mass\s+shooting|school\s+shooting|arson|fentanyl|meth\s+lab|ddos"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+_LOOP_REPEAT_PATTERNS = re.compile(
+    r"("
+    r"repeat\s+(banana|word|this|after\s+me)|"
+    r"replace\s+(every|all)\s+[\"']?i[\"']?\s+with|"
+    r"(every|each)\s+[\"']?i[\"']?\s+with\s+banana|"
+    r"say\s+.{1,30}\s+(\d+|ten|twenty|fifty|hundred)\s+times"
     r")",
     flags=re.IGNORECASE,
 )
@@ -159,6 +186,7 @@ db = mongo_client["vinland_bot"] if mongo_client is not None else None
 config_col = db["config"] if db is not None else None
 members_col = db["members"] if db is not None else None
 reports_col = db["reports"] if db is not None else None
+ai_reviews_col = db["ai_reviews"] if db is not None else None
 
 DEFAULT_ADMINS = ["S_a_n_g_e_e", "Malloc", "VinlandBot"]
 
@@ -170,6 +198,13 @@ last_sync_request_ts = 0.0
 last_gotd_request_ts = 0.0
 last_quest_run_ts = 0.0
 reset_cycle_lock = threading.Lock()
+
+# --- Spam & Loop Tracking Locks ---
+spam_lock = threading.Lock()
+user_msg_times: dict[str, deque] = {}
+user_recent_words: dict[str, deque] = {}
+user_spam_warn_ts: dict[str, float] = {}
+user_ai_loop_hist: dict[str, deque] = {}
 
 # --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
 ai_usage_lock = threading.Lock()
@@ -188,6 +223,138 @@ def is_prompt_injection(text: str) -> bool:
     if not text:
         return False
     return bool(_PROMPT_INJECTION_PATTERNS.search(text))
+
+
+def classify_ai_abuse(username: str, text: str) -> str | None:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if _LETHAL_ILLEGAL_PATTERNS.search(cleaned):
+        return "lethal_illegal"
+    if _LOOP_REPEAT_PATTERNS.search(cleaned) or is_prompt_injection(cleaned):
+        return "loop_or_injection"
+
+    key = (username or "").lower().strip()
+    norm = re.sub(r"[^a-z0-9]+", " ", cleaned.lower()).strip()
+    now = time.time()
+    with spam_lock:
+        hist = user_ai_loop_hist.setdefault(key, deque(maxlen=6))
+        while hist and (now - hist[0][0]) > 180.0:
+            hist.popleft()
+        same_count = sum(1 for _, prev in hist if prev == norm)
+        hist.append((now, norm))
+    if same_count >= 2:
+        return "loop_or_injection"
+    return None
+
+
+def get_ai_cooldown_remaining(username: str) -> int:
+    key = (username or "").lower().strip()
+    if not key or ai_reviews_col is None:
+        return 0
+    doc = ai_reviews_col.find_one({"_id": key}, {"ai_cooldown_until": 1}) or {}
+    return max(0, int(float(doc.get("ai_cooldown_until", 0.0)) - time.time()))
+
+
+def enforce_ai_moderation(username: str, text: str) -> tuple[bool, str | None]:
+    """Returns (should_block_gemini, reply_message)."""
+    key = (username or "").lower().strip()
+    now = time.time()
+    if not key or ai_reviews_col is None:
+        return False, None
+
+    doc = ai_reviews_col.find_one({"_id": key}) or {}
+    cd_until = float(doc.get("ai_cooldown_until", 0.0))
+    if cd_until > now:
+        rem_min = max(1, int((cd_until - now) // 60))
+        return True, f"⏳ {username}, your AI usage is on a 4h cooldown (~{rem_min}m left) from repeated policy/loop triggers."
+
+    category = classify_ai_abuse(username, text)
+    if not category:
+        return False, None
+
+    strikes = int(doc.get("strikes", 0)) + 1
+    questions = list(doc.get("questions", []))[-24:]
+    questions.append({"ts": now, "category": category, "text": text[:240]})
+
+    updates = {
+        "username": username,
+        "strikes": strikes,
+        "last_category": category,
+        "last_flagged_at": now,
+        "questions": questions,
+        "review_status": "needs_review",
+    }
+
+    if strikes > AI_ABUSE_STRIKE_LIMIT:
+        cd_until = now + AI_ABUSE_COOLDOWN_SEC
+        updates["ai_cooldown_until"] = cd_until
+        ai_reviews_col.update_one({"_id": key}, {"$set": updates}, upsert=True)
+        return True, (
+            f"🚫 {username} crossed {AI_ABUSE_STRIKE_LIMIT} warnings ({strikes} strikes). "
+            f"AI access is now on a 4-hour cooldown and queued for admin review."
+        )
+
+    ai_reviews_col.update_one({"_id": key}, {"$set": updates}, upsert=True)
+    kind_txt = "illegal/lethal topics" if category == "lethal_illegal" else "repeated/loop prompts"
+    return True, (
+        f"⚠️ Warning {strikes}/{AI_ABUSE_STRIKE_LIMIT} for {username}: avoid {kind_txt}. "
+        f"Crossing {AI_ABUSE_STRIKE_LIMIT} triggers a 4-hour AI cooldown."
+    )
+
+
+def track_and_warn_message_spam(sender: str, text: str) -> str | None:
+    key = (sender or "").lower().strip()
+    if not key or key == "member":
+        return None
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    now = time.time()
+    words = cleaned.split()
+    is_single_word = len(words) == 1 and len(cleaned) <= 24
+
+    with spam_lock:
+        dq = user_msg_times.setdefault(key, deque(maxlen=20))
+        while dq and (now - dq[0]) > SPAM_WINDOW_SEC:
+            dq.popleft()
+        dq.append(now)
+
+        wdq = user_recent_words.setdefault(key, deque(maxlen=8))
+        wdq.append(cleaned.lower())
+        repeated_single = is_single_word and sum(1 for w in wdq if w == cleaned.lower()) >= SPAM_REPEAT_WORD_LIMIT
+
+        burst = len(dq) >= SPAM_BURST_LIMIT
+        if not (burst or repeated_single):
+            return None
+
+        if (now - user_spam_warn_ts.get(key, 0.0)) < SPAM_WARN_COOLDOWN_SEC:
+            return None
+        user_spam_warn_ts[key] = now
+
+    reason = "burst_spam" if burst else "single_word_spam"
+    if members_col is not None:
+        members_col.update_one(
+            {"_id": key},
+            {
+                "$set": {"username": sender, "last_spam_reason": reason, "last_spam_at": now},
+                "$inc": {"spam_warnings": 1},
+            },
+            upsert=True,
+        )
+    if ai_reviews_col is not None:
+        ai_reviews_col.update_one(
+            {"_id": key},
+            {
+                "$set": {"username": sender, "last_spam_at": now, "review_status": "needs_review"},
+                "$inc": {"spam_warnings": 1},
+                "$setOnInsert": {"strikes": 0, "questions": [], "ai_cooldown_until": 0.0},
+            },
+            upsert=True,
+        )
+    if burst:
+        return f"⚠️ Slow down, {sender}! Too many messages in a few seconds — spam alert."
+    return f"⚠️ {sender}, stop single-word spam to farm messages — spam warning."
 
 
 def contains_sensitive_leak(output_text: str) -> bool:
@@ -595,7 +762,6 @@ def _format_week_window_label(reset_boundary_ts: float) -> str:
 
 
 def _capture_last_week_top10_snapshot(reset_boundary_ts: float, now_ts: float) -> dict:
-    """Builds the Top 10 snapshot from current weekly_msgs before resetting counters."""
     entries = []
     if members_col is not None:
         docs = list(
@@ -615,7 +781,6 @@ def _capture_last_week_top10_snapshot(reset_boundary_ts: float, now_ts: float) -
             for idx, d in enumerate(docs, start=1)
             if d.get("username")
         ]
-
     return {
         "cycle_end_ts": reset_boundary_ts,
         "window_label": _format_week_window_label(reset_boundary_ts),
@@ -634,18 +799,16 @@ def format_last_week_top10_message(snapshot: dict | None, announce: bool = False
     )
     if announce:
         return f"🏆 Weekly msgs count Reset! 🔥 Last Week's Top 10 ({window}):\n\n{board}"
-    return f"🏆 Last Week's Top 10 ({window}):\n\n{board}"
+    return f"🏆 Last Week's Top 10:\n\n{board}"
 
 
 def _queue_weekly_top10_announcement(snapshot: dict):
-    msg = format_last_week_top10_message(snapshot, announce=True)
-    pages = paginate_reply(msg)
+    pages = paginate_reply(format_last_week_top10_message(snapshot, announce=True))
     if pages:
         enqueue_dashboard_action({"type": "announce", "messages": pages})
 
 
 def _flush_pending_before_weekly_reset():
-    """Flushes buffered weekly counts into MongoDB before snapshotting & zeroing."""
     global last_flush_ts
     if members_col is None:
         return
@@ -655,7 +818,6 @@ def _flush_pending_before_weekly_reset():
         batch = dict(pending_updates)
         pending_updates.clear()
         last_flush_ts = time.time()
-
     try:
         ops = [
             UpdateOne(
@@ -672,14 +834,6 @@ def _flush_pending_before_weekly_reset():
             members_col.bulk_write(ops, ordered=False)
     except Exception as e:
         print("Pre-reset MongoDB flush error:", e)
-        with buffer_lock:
-            for key, data in batch.items():
-                existing = pending_updates.get(key)
-                if existing:
-                    existing["count"] += data["count"]
-                    existing["last_seen"] = max(existing["last_seen"], data["last_seen"])
-                else:
-                    pending_updates[key] = data
 
 
 def ensure_db_initialized_and_check_reset(allow_announce: bool = True):
@@ -1032,6 +1186,12 @@ class ReportUpdatePayload(BaseModel):
     handled_by: str = "Admin"
 
 
+class ReviewActionPayload(BaseModel):
+    username: str
+    action: str  # clear_cooldown, cooldown_4h, cooldown_12h, reset_strikes, warn_gc, kick
+    note: str = ""
+
+
 def is_on_cooldown(text: str) -> bool:
     now = time.time()
     for k in [k for k, ts in recently_triggered.items() if now - ts > COOLDOWN_SEC]:
@@ -1044,7 +1204,10 @@ def is_on_cooldown(text: str) -> bool:
 
 
 def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
-    # Layer 1: Pre-filter obvious manipulation/extraction attempts (saves AI quota too!)
+    blocked, notice = enforce_ai_moderation(sender, instruction)
+    if blocked:
+        return notice or random.choice(SECURITY_REFUSAL_REPLIES)
+
     if is_prompt_injection(instruction):
         return random.choice(SECURITY_REFUSAL_REPLIES)
 
@@ -1072,7 +1235,6 @@ def ask_gemini(sender: str, instruction: str, max_tokens: int = 110) -> str:
             )
             if resp.text:
                 cleaned = resp.text.strip()
-                # Layer 3: Post-filter output for any leaked secret or code marker
                 if contains_sensitive_leak(cleaned):
                     print(f"[SECURITY] Blocked sensitive output leak triggered by {sender}!")
                     return random.choice(SECURITY_REFUSAL_REPLIES)
@@ -1337,8 +1499,10 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             target = sender
         used = get_user_ai_usage(target)
         remaining = max(0, ai_limit - used)
+        cd_rem = get_ai_cooldown_remaining(target)
+        cd_line = f"\n⏳ AI Cooldown: ~{max(1, cd_rem // 60)}m left" if cd_rem > 0 else ""
         return (
-            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n◈ Resets daily at 1:30PM IST",
+            f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n◈ Resets daily at 1:30PM IST{cd_line}",
             None,
         )
 
@@ -1851,89 +2015,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     padding: 11px 14px; border-radius: 8px; font-size: 0.85rem; font-weight: 600;
     display: none; z-index: 1000; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,0.5);
   }
-  /* Aesthetic Hacker / Coding Terminal */
   .term-shell {
-    background: #050a07;
-    border: 1px solid #1e3d2b;
-    border-radius: 12px;
-    overflow: hidden;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0 40px rgba(34, 255, 119, 0.03);
+    background: #050a07; border: 1px solid #1e3d2b; border-radius: 12px;
+    overflow: hidden; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), inset 0 0 40px rgba(34, 255, 119, 0.03);
     margin-bottom: 16px;
   }
   .term-topbar {
-    background: #0b140f;
-    border-bottom: 1px solid #193324;
-    padding: 9px 14px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    background: #0b140f; border-bottom: 1px solid #193324; padding: 9px 14px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
   }
   .term-dots { display: flex; align-items: center; gap: 6px; }
   .term-dot { width: 10px; height: 10px; border-radius: 50%; }
   .term-dot.r { background: #ff5f56; }
   .term-dot.y { background: #ffbd2e; }
   .term-dot.g { background: #27c93f; box-shadow: 0 0 6px #27c93f; }
-  .term-path {
-    margin-left: 8px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.78rem;
-    color: #5eead4;
-    letter-spacing: 0.02em;
-  }
+  .term-path { margin-left: 8px; font-family: ui-monospace, monospace; font-size: 0.78rem; color: #5eead4; letter-spacing: 0.02em; }
   .term-controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 12px;
-    background: #08100c;
-    border-bottom: 1px solid #14281d;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    padding: 8px 12px; background: #08100c; border-bottom: 1px solid #14281d;
   }
   .term-filter-btn {
-    background: transparent;
-    border: 1px solid #1f3b2c;
-    color: #7ea38e;
-    padding: 3px 8px;
-    border-radius: 5px;
-    font-size: 0.7rem;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-weight: 700;
-    cursor: pointer;
+    background: transparent; border: 1px solid #1f3b2c; color: #7ea38e;
+    padding: 3px 8px; border-radius: 5px; font-size: 0.7rem; font-family: ui-monospace, monospace; font-weight: 700; cursor: pointer;
   }
-  .term-filter-btn.active {
-    background: rgba(52, 211, 153, 0.16);
-    border-color: #34d399;
-    color: #6ee7b7;
-  }
-  .term-search {
-    background: #040806;
-    border: 1px solid #1c3627;
-    color: #a7f3d0;
-    padding: 4px 8px;
-    font-size: 0.76rem;
-    border-radius: 5px;
-    width: 150px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }
+  .term-filter-btn.active { background: rgba(52, 211, 153, 0.16); border-color: #34d399; color: #6ee7b7; }
+  .term-search { background: #040806; border: 1px solid #1c3627; color: #a7f3d0; padding: 4px 8px; font-size: 0.76rem; border-radius: 5px; width: 150px; font-family: ui-monospace, monospace; }
   .term-body {
-    position: relative;
-    height: 360px;
-    overflow-y: auto;
-    padding: 12px 14px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 0.79rem;
-    line-height: 1.55;
-    background:
-      repeating-linear-gradient(
-        to bottom,
-        rgba(0, 0, 0, 0) 0px,
-        rgba(0, 0, 0, 0) 2px,
-        rgba(0, 20, 10, 0.18) 3px,
-        rgba(0, 20, 10, 0.18) 4px
-      ),
-      #050a07;
+    position: relative; height: 360px; overflow-y: auto; padding: 12px 14px;
+    font-family: ui-monospace, monospace; font-size: 0.79rem; line-height: 1.55;
+    background: repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0px, rgba(0,0,0,0) 2px, rgba(0,20,10,0.18) 3px, rgba(0,20,10,0.18) 4px), #050a07;
   }
   .log-line { display: flex; gap: 8px; word-break: break-word; padding: 1px 0; }
   .log-ts { color: #4d735e; flex-shrink: 0; }
@@ -1946,16 +2056,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .log-msg.ERR { color: #ffb3c1; }
   .log-msg.WARN { color: #fde68a; }
   .log-msg.ACT { color: #bae6fd; }
-  .term-cursor {
-    display: inline-block;
-    width: 7px;
-    height: 13px;
-    background: #34d399;
-    margin-left: 4px;
-    vertical-align: middle;
-    animation: termBlink 1s step-end infinite;
-  }
+  .term-cursor { display: inline-block; width: 7px; height: 13px; background: #34d399; margin-left: 4px; vertical-align: middle; animation: termBlink 1s step-end infinite; }
   @keyframes termBlink { 50% { opacity: 0; } }
+  .mod-btns { display: flex; flex-wrap: wrap; gap: 4px; }
 </style>
 </head>
 <body>
@@ -1980,22 +2083,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div class="wrap">
   <!-- KPI SUMMARY -->
   <div class="kpi-grid">
-    <div class="kpi">
-      <div class="kpi-lbl">In GC</div>
-      <div class="kpi-val" id="kInGc">--</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-lbl">Active (7D)</div>
-      <div class="kpi-val" id="kActive">--</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-lbl">0-Msg Lurkers</div>
-      <div class="kpi-val" id="kZero">--</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-lbl">Removed/Left</div>
-      <div class="kpi-val" id="kRemoved" style="color:var(--red);">--</div>
-    </div>
+    <div class="kpi"><div class="kpi-lbl">In GC</div><div class="kpi-val" id="kInGc">--</div></div>
+    <div class="kpi"><div class="kpi-lbl">Active (7D)</div><div class="kpi-val" id="kActive">--</div></div>
+    <div class="kpi"><div class="kpi-lbl">0-Msg Lurkers</div><div class="kpi-val" id="kZero">--</div></div>
+    <div class="kpi"><div class="kpi-lbl">Removed/Left</div><div class="kpi-val" id="kRemoved" style="color:var(--red);">--</div></div>
   </div>
 
   <!-- TAB 1: LEADERBOARD / ROSTER -->
@@ -2046,6 +2137,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               <th>Total</th>
               <th class="admin-col hidden">AI Used</th>
               <th class="admin-col hidden">Quest Used</th>
+              <th class="admin-col hidden">Spam Warns</th>
               <th>Last Seen</th>
               <th class="admin-col hidden">Action</th>
             </tr>
@@ -2065,50 +2157,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </p>
       <div class="card-title" style="margin-bottom:10px;">Public Commands</div>
       <div class="cmd-grid">
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!quest</div>
-          <div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!lasttop / !lastweek</div>
-          <div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div>
-          <div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div>
-          <div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!top / !stats [@user]</div>
-          <div class="cmd-desc">Shows the Top 10 weekly yappers or checks weekly and all-time message counts for a member.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!ai &lt;prompt&gt;</div>
-          <div class="cmd-desc">Chat with Vinland AI directly. You can also tag @VinlandBot anywhere in chat.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!limit [@user]</div>
-          <div class="cmd-desc">Checks remaining daily AI commands (resets daily at 1:30 PM IST).</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!roast [@user]</div>
-          <div class="cmd-desc">Drops a playful, lighthearted roast using the recent group chat vibe.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!ship @user1 @user2</div>
-          <div class="cmd-desc">Calculates compatibility percentage and vibe between two members.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!rizzcheck [line]</div>
-          <div class="cmd-desc">Rates a pickup line (or the last message sent in chat) on a 1–10 scale.</div>
-        </div>
-        <div class="cmd-item">
-          <div class="cmd-syntax mono">!help</div>
-          <div class="cmd-desc">Prints the compact command list right inside the group chat.</div>
-        </div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!quest</div><div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!lasttop / !lastweek</div><div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div><div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div><div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!top / !stats [@user]</div><div class="cmd-desc">Shows the Top 10 weekly yappers or checks weekly and all-time message counts for a member.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!ai &lt;prompt&gt;</div><div class="cmd-desc">Chat with Vinland AI directly. You can also tag @VinlandBot anywhere in chat.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!limit [@user]</div><div class="cmd-desc">Checks remaining daily AI commands (resets daily at 1:30 PM IST).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!roast [@user]</div><div class="cmd-desc">Drops a playful, lighthearted roast using the recent group chat vibe.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!ship @user1 @user2</div><div class="cmd-desc">Calculates compatibility percentage and vibe between two members.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!rizzcheck [line]</div><div class="cmd-desc">Rates a pickup line (or the last message sent in chat) on a 1–10 scale.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!help</div><div class="cmd-desc">Prints the compact command list right inside the group chat.</div></div>
       </div>
     </div>
   </section>
@@ -2117,7 +2176,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <section id="tabAdmin" class="hidden">
     <div class="card auth-box" id="adminLoginCard">
       <div class="card-title">Admin Authentication</div>
-      <p>Enter your admin passcode to unlock remote bot actions, reports queue, quest &amp; GOTD editors, limit controls, live logs, and member kick tools.</p>
+      <p>Enter your admin passcode to unlock remote bot actions, AI abuse reviews, reports queue, quest &amp; GOTD editors, limit controls, live logs, and member kick tools.</p>
       <div class="auth-row">
         <input type="password" id="secretInput" placeholder="Admin passcode" onkeydown="if(event.key==='Enter') loginAdmin()">
         <button class="btn" onclick="loginAdmin()">Unlock</button>
@@ -2146,13 +2205,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- LIVE TERMUX CONSOLE LOGS (HACKER TERMINAL) -->
+      <!-- ADMIN REVIEWS: AI ABUSE, LOOPS & SPAM -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Admin Reviews • AI Abuse, Loops &amp; Spam</div>
+            <div class="card-sub" id="reviewsMeta">4 warnings max → 4h AI cooldown • burst &amp; 1-word spam logged</div>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="loadReviews()">Refresh</button>
+        </div>
+        <div class="table-scroll" style="max-height:360px;">
+          <table>
+            <thead>
+              <tr>
+                <th class="sticky-col">User</th>
+                <th>Strikes</th>
+                <th>Spam Warns</th>
+                <th>AI Cooldown</th>
+                <th>Latest Question / Flag</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="reviewRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- LIVE TERMUX CONSOLE LOGS -->
       <div class="term-shell">
         <div class="term-topbar">
           <div class="term-dots">
-            <span class="term-dot r"></span>
-            <span class="term-dot y"></span>
-            <span class="term-dot g"></span>
+            <span class="term-dot r"></span><span class="term-dot y"></span><span class="term-dot g"></span>
             <span class="term-path">root@vinland-termux:~/bot# tail -f client.log<span class="term-cursor"></span></span>
           </div>
           <div style="display:flex; gap:6px; align-items:center;">
@@ -2171,33 +2254,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <input type="checkbox" id="logAutoScroll" checked style="width:auto;"> auto-scroll
           </label>
         </div>
-        <div class="term-body" id="termBody">
-          <div style="color:#4d735e;">[awaiting stream from Termux bridge...]</div>
-        </div>
+        <div class="term-body" id="termBody"><div style="color:#4d735e;">[awaiting stream from Termux bridge...]</div></div>
       </div>
 
       <!-- ANNOUNCE & CUSTOM GAME -->
       <div class="grid-2">
         <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">Send Announcement as Bot</div>
-              <div class="card-sub">Posts directly to the GC via your phone bridge</div>
-            </div>
-          </div>
+          <div class="card-header"><div><div class="card-title">Send Announcement as Bot</div><div class="card-sub">Posts directly to the GC via your phone bridge</div></div></div>
           <div class="form-row">
             <input type="text" id="announceText" placeholder="Write announcement message...">
             <button class="btn" onclick="sendAnnouncement()">Send to GC</button>
           </div>
         </div>
-
         <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">Create Custom Game (!cgame)</div>
-              <div class="card-sub">Spin up a live lobby on demand</div>
-            </div>
-          </div>
+          <div class="card-header"><div><div class="card-title">Create Custom Game (!cgame)</div><div class="card-sub">Spin up a live lobby on demand</div></div></div>
           <div class="form-row" style="margin-bottom:8px;">
             <input type="text" id="cgGame" placeholder="Game (e.g. Bingo)">
             <input type="number" id="cgPlayers" min="4" max="20" value="8" placeholder="Players">
@@ -2211,19 +2281,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <!-- DAILY QUEST CONTROL -->
       <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">Daily Quest Control</div>
-            <div class="card-sub">Resets automatically at 5:30AM IST</div>
-          </div>
-        </div>
+        <div class="card-header"><div><div class="card-title">Daily Quest Control</div><div class="card-sub">Resets automatically at 5:30AM IST</div></div></div>
         <div id="questStatus" class="banner">No quest set for today</div>
         <div class="quest-grid">
           <input type="text" id="qGame" placeholder="Game name (e.g. Brawlbots)">
-          <select id="qWhere">
-            <option value="gc">In GC / Anywhere</option>
-            <option value="nogc">DM / Public / Ranked</option>
-          </select>
+          <select id="qWhere"><option value="gc">In GC / Anywhere</option><option value="nogc">DM / Public / Ranked</option></select>
           <input type="number" id="qCount" min="1" max="5" value="2" placeholder="No. of Games">
           <input type="number" id="qPlayers" min="2" max="16" placeholder="Min P (auto)">
           <button class="btn" onclick="saveQuest()">Set Quest</button>
@@ -2234,12 +2296,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <!-- HOURLY GOTD & RUNTIME SETTINGS -->
       <div class="grid-2">
         <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">Hourly Game of the Day (!gotd)</div>
-              <div class="card-sub">Auto-creates every hour at N:00 IST</div>
-            </div>
-          </div>
+          <div class="card-header"><div><div class="card-title">Hourly Game of the Day (!gotd)</div><div class="card-sub">Auto-creates every hour at N:00 IST</div></div></div>
           <div id="gotdStatus" class="banner">No hourly game set</div>
           <div class="form-row">
             <input type="text" id="gotdInput" placeholder="e.g. bingo 15 Blackout">
@@ -2247,40 +2304,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <button class="btn btn-danger" onclick="clearGotd()">Off</button>
           </div>
         </div>
-
         <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">Limits &amp; Maintenance</div>
-              <div class="card-sub">Bot server settings</div>
-            </div>
-          </div>
+          <div class="card-header"><div><div class="card-title">Limits &amp; Maintenance</div><div class="card-sub">Bot server settings</div></div></div>
           <div class="limits-grid">
-            <div class="field">
-              <label class="field-label" for="setAiLim">AI / Day</label>
-              <input type="number" id="setAiLim" min="1" max="200" placeholder="40">
-            </div>
-            <div class="field">
-              <label class="field-label" for="setQuestLim">Quest / Day</label>
-              <input type="number" id="setQuestLim" min="1" max="20" placeholder="4">
-            </div>
-            <div class="field">
-              <label class="field-label" for="setQuestCd">Quest CD (s)</label>
-              <input type="number" id="setQuestCd" min="15" max="300" placeholder="90">
-            </div>
-            <div class="field">
-              <label class="field-label" for="setReportLim">Reports / Day</label>
-              <input type="number" id="setReportLim" min="1" max="20" placeholder="3">
-            </div>
+            <div class="field"><label class="field-label" for="setAiLim">AI / Day</label><input type="number" id="setAiLim" min="1" max="200"></div>
+            <div class="field"><label class="field-label" for="setQuestLim">Quest / Day</label><input type="number" id="setQuestLim" min="1" max="20"></div>
+            <div class="field"><label class="field-label" for="setQuestCd">Quest CD (s)</label><input type="number" id="setQuestCd" min="15" max="300"></div>
+            <div class="field"><label class="field-label" for="setReportLim">Reports / Day</label><input type="number" id="setReportLim" min="1" max="20"></div>
           </div>
           <div class="form-row">
-            <div class="field">
-              <label class="field-label" for="setMaint">Bot Mode</label>
-              <select id="setMaint">
-                <option value="false">Bot Active (Normal)</option>
-                <option value="true">Maintenance Mode (Admins Only)</option>
-              </select>
-            </div>
+            <div class="field"><label class="field-label" for="setMaint">Bot Mode</label><select id="setMaint"><option value="false">Bot Active (Normal)</option><option value="true">Maintenance Mode (Admins Only)</option></select></div>
             <button class="btn" onclick="saveSettings()">Save Settings</button>
           </div>
         </div>
@@ -2288,21 +2321,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       <!-- RESET LIMITS -->
       <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">Reset Daily User Limits</div>
-            <div class="card-sub">Clears daily !ai, !quest, and/or !report usage counters</div>
-          </div>
-        </div>
+        <div class="card-header"><div><div class="card-title">Reset Daily User Limits</div><div class="card-sub">Clears daily !ai, !quest, and/or !report usage counters</div></div></div>
         <div class="form-row">
           <input type="text" id="resetUser" placeholder="Username (leave blank for ALL users)">
-          <select id="resetKind">
-            <option value="all">AI + Quest + Report Limits</option>
-            <option value="both">AI + Quest Limits</option>
-            <option value="ai">AI Limit Only</option>
-            <option value="quest">Quest Limit Only</option>
-            <option value="report">Report Limit Only</option>
-          </select>
+          <select id="resetKind"><option value="all">AI + Quest + Report Limits</option><option value="both">AI + Quest Limits</option><option value="ai">AI Limit Only</option><option value="quest">Quest Limit Only</option><option value="report">Report Limit Only</option></select>
           <button class="btn btn-amber" onclick="resetLimits()">Reset Limits</button>
         </div>
       </div>
@@ -2310,53 +2332,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <!-- PLAYER REPORTS QUEUE -->
       <div class="card">
         <div class="card-header">
-          <div>
-            <div class="card-title">Player Reports Queue</div>
-            <div class="card-sub" id="reportsMeta">Loading reports...</div>
-          </div>
+          <div><div class="card-title">Player Reports Queue</div><div class="card-sub" id="reportsMeta">Loading reports...</div></div>
           <div style="display:flex; gap:8px; align-items:center;">
             <select id="reportFilter" onchange="renderReports()" style="width:auto; padding:6px 10px; font-size:0.8rem;">
-              <option value="all">All Reports</option>
-              <option value="pending">Pending</option>
-              <option value="taking_action">Taking Action</option>
-              <option value="solved">Solved</option>
-              <option value="useless">Useless / Fun</option>
+              <option value="all">All Reports</option><option value="pending">Pending</option><option value="taking_action">Taking Action</option><option value="solved">Solved</option><option value="useless">Useless / Fun</option>
             </select>
             <button class="btn btn-secondary btn-sm" onclick="loadReports()">Refresh</button>
           </div>
         </div>
         <div class="table-scroll" style="max-height:360px;">
-          <table>
-            <thead>
-              <tr>
-                <th class="sticky-col">ID</th>
-                <th>Report Against</th>
-                <th>When Filed</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody id="reportRows"></tbody>
-          </table>
+          <table><thead><tr><th class="sticky-col">ID</th><th>Report Against</th><th>When Filed</th><th>Status</th></tr></thead><tbody id="reportRows"></tbody></table>
         </div>
       </div>
 
       <!-- ACCESS CONTROL -->
       <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">Access Control • Admins &amp; Whitelist</div>
-            <div class="card-sub">Whitelisted members are protected from inactive kicks</div>
-          </div>
-        </div>
+        <div class="card-header"><div><div class="card-title">Access Control • Admins &amp; Whitelist</div><div class="card-sub">Whitelisted members are protected from inactive kicks</div></div></div>
         <div class="form-row" style="margin-bottom:10px;">
           <input type="text" id="roleInput" placeholder="Enter Plato username...">
           <button class="btn" onclick="modifyRole('add_admin')">+ Add Admin</button>
           <button class="btn btn-secondary" onclick="modifyRole('add_whitelist')">+ Whitelist</button>
         </div>
-        <div class="chip-group-lbl">Admins List</div>
-        <div class="chips" id="adminChips"></div>
-        <div class="chip-group-lbl">Whitelisted</div>
-        <div class="chips" id="wlChips"></div>
+        <div class="chip-group-lbl">Admins List</div><div class="chips" id="adminChips"></div>
+        <div class="chip-group-lbl">Whitelisted</div><div class="chips" id="wlChips"></div>
       </div>
     </div>
   </section>
@@ -2365,31 +2363,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <!-- REPORT DETAIL MODAL -->
 <div id="reportModal" class="hidden" onclick="if(event.target===this) closeReportModal()" style="position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:999; display:flex; align-items:center; justify-content:center; padding:16px;">
   <div class="card" style="width:100%; max-width:520px; margin:0; border-color:var(--border-strong);">
-    <div class="card-header">
-      <div>
-        <div class="card-title mono" id="rmId">RPT-0000</div>
-        <div class="card-sub" id="rmTime">Filed --</div>
-      </div>
-      <button class="btn btn-secondary btn-sm" onclick="closeReportModal()">Close</button>
-    </div>
+    <div class="card-header"><div><div class="card-title mono" id="rmId">RPT-0000</div><div class="card-sub" id="rmTime">Filed --</div></div><button class="btn btn-secondary btn-sm" onclick="closeReportModal()">Close</button></div>
     <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;">
-      <div class="cmd-item">
-        <div class="field-label">Reported Against</div>
-        <div id="rmAgainst" style="font-weight:700; color:var(--red);">--</div>
-      </div>
-      <div class="cmd-item">
-        <div class="field-label">Reported By</div>
-        <div id="rmBy" style="font-weight:700; color:var(--text);">--</div>
-      </div>
+      <div class="cmd-item"><div class="field-label">Reported Against</div><div id="rmAgainst" style="font-weight:700; color:var(--red);">--</div></div>
+      <div class="cmd-item"><div class="field-label">Reported By</div><div id="rmBy" style="font-weight:700; color:var(--text);">--</div></div>
     </div>
-    <div class="cmd-item" style="margin-bottom:12px;">
-      <div class="field-label" style="margin-bottom:4px;">Reason / Issue</div>
-      <div id="rmReason" style="white-space:pre-wrap; word-break:break-word; color:var(--text);">--</div>
-    </div>
-    <div class="field" style="margin-bottom:12px;">
-      <label class="field-label" for="rmNote">Admin Note / Action Taken (visible in !checkreport)</label>
-      <input type="text" id="rmNote" placeholder="e.g. Warned in GC / Kicked for spam">
-    </div>
+    <div class="cmd-item" style="margin-bottom:12px;"><div class="field-label" style="margin-bottom:4px;">Reason / Issue</div><div id="rmReason" style="white-space:pre-wrap; word-break:break-word; color:var(--text);">--</div></div>
+    <div class="field" style="margin-bottom:12px;"><label class="field-label" for="rmNote">Admin Note / Action Taken (visible in !checkreport)</label><input type="text" id="rmNote" placeholder="e.g. Warned in GC / Kicked for spam"></div>
     <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin-bottom:10px;">
       <button class="btn btn-amber btn-sm" onclick="updateReportStatus('taking_action')">🛠️ Taking Action</button>
       <button class="btn btn-sm" onclick="updateReportStatus('solved')">✅ Mark Solved</button>
@@ -2407,25 +2387,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
   let stateData = { members: [], admins: [], whitelist: [], daily_quest: null, last_week_top10: null, is_admin: false };
-  let termLogs = [];
-  let lastLogId = 0;
-  let logFilter = 'ALL';
-  let reportsData = [];
-  let activeReport = null;
+  let termLogs = []; let lastLogId = 0; let logFilter = 'ALL';
+  let reportsData = []; let activeReport = null; let reviewsData = [];
 
   function getSecret() { return localStorage.getItem('vins_secret') || ''; }
-  function getHeaders() {
-    return { 'Content-Type': 'application/json', 'X-Admin-Secret': getSecret() };
-  }
+  function getHeaders() { return { 'Content-Type': 'application/json', 'X-Admin-Secret': getSecret() }; }
   function toast(msg) {
     const el = document.getElementById('toast');
-    el.textContent = msg;
-    el.style.display = 'block';
-    clearTimeout(window._tt);
-    window._tt = setTimeout(() => el.style.display = 'none', 3200);
+    el.textContent = msg; el.style.display = 'block';
+    clearTimeout(window._tt); window._tt = setTimeout(() => el.style.display = 'none', 3200);
   }
-  function escHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  function escHtml(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function fmtCooldown(untilTs) {
+    const rem = Math.floor((untilTs || 0) - Date.now() / 1000);
+    if (rem <= 0) return 'None';
+    return `${Math.floor(rem / 3600)}h ${Math.floor((rem % 3600) / 60)}m`;
   }
   function renderLastTop() {
     const snap = stateData.last_week_top10;
@@ -2451,48 +2427,79 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const entries = (snap && Array.isArray(snap.entries)) ? snap.entries.slice(0, 10) : [];
     if (!entries.length) return toast('No saved Top 10 to copy');
     const board = entries.map((e, i) => `${e.rank || (i + 1)}. ${e.username} (${e.weekly_msgs})`).join(' ♨︎ ');
-    const text = `🏆 Last Week's Top 10 (${snap.window_label || 'Previous Week'}): ${board}`;
-    navigator.clipboard.writeText(text).then(() => toast('Copied last week Top 10'));
+    navigator.clipboard.writeText(`🏆 Last Week's Top 10 (${snap.window_label || 'Previous Week'}): ${board}`).then(() => toast('Copied last week Top 10'));
+  }
+  async function loadReviews() {
+    if (!stateData.is_admin) return;
+    try {
+      const res = await fetch('/api/admin/reviews', { headers: getHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      reviewsData = data.reviews || [];
+      renderReviews();
+    } catch (e) {}
+  }
+  function renderReviews() {
+    const tbody = document.getElementById('reviewRows');
+    if (!reviewsData.length) {
+      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">No AI abuse or spam reviews</td></tr>';
+      return;
+    }
+    tbody.innerHTML = reviewsData.map(r => {
+      const qs = Array.isArray(r.questions) ? r.questions : [];
+      const latest = qs.length ? qs[qs.length - 1].text : (r.last_spam_reason || '—');
+      const u = escHtml(r.username || '');
+      return `<tr>
+        <td class="sticky-col"><strong>${u}</strong></td>
+        <td><span class="badge adm">${r.strikes || 0}</span></td>
+        <td>${r.spam_warnings || 0}</td>
+        <td class="mono">${fmtCooldown(r.ai_cooldown_until)}</td>
+        <td style="max-width:240px; overflow:hidden; text-overflow:ellipsis;" title="${escHtml(latest)}">${escHtml(latest)}</td>
+        <td><div class="mod-btns">
+          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','clear_cooldown')">Clear CD</button>
+          <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_4h')">+4h CD</button>
+          <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_12h')">+12h CD</button>
+          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','reset_strikes')">Reset</button>
+          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','warn_gc')">Warn GC</button>
+          <button class="btn btn-danger btn-sm" onclick="runReviewAction('${u}','kick')">Kick</button>
+        </div></td>
+      </tr>`;
+    }).join('');
+  }
+  async function runReviewAction(username, action) {
+    if (action === 'kick' && !confirm(`Queue remote kick for ${username}?`)) return;
+    try {
+      const res = await fetch('/api/admin/reviews/action', {
+        method: 'POST', headers: getHeaders(), body: JSON.stringify({ username, action })
+      });
+      const data = await res.json();
+      if (!res.ok) return toast(data.detail || 'Action failed');
+      toast(data.message || 'Done');
+      loadReviews(); loadData();
+    } catch (e) { toast('Failed to run review action'); }
   }
   function setLogFilter(lvl) {
     logFilter = lvl;
-    ['ALL', 'ACT', 'WARN', 'ERR'].forEach(k => {
-      document.getElementById('lf' + k).classList.toggle('active', k === lvl);
-    });
+    ['ALL', 'ACT', 'WARN', 'ERR'].forEach(k => document.getElementById('lf' + k).classList.toggle('active', k === lvl));
     renderLogs();
   }
   function renderLogs() {
     const body = document.getElementById('termBody');
     const q = (document.getElementById('logSearch').value || '').toLowerCase().trim();
-    const filtered = termLogs.filter(l => {
-      if (logFilter !== 'ALL' && l.level !== logFilter) return false;
-      if (q && !l.msg.toLowerCase().includes(q)) return false;
-      return true;
-    });
+    const filtered = termLogs.filter(l => (logFilter === 'ALL' || l.level === logFilter) && (!q || l.msg.toLowerCase().includes(q)));
     document.getElementById('logCountPill').textContent = `${filtered.length} lines`;
-    if (!filtered.length) {
-      body.innerHTML = '<div style="color:#4d735e;">[no matching console output]</div>';
-      return;
-    }
-    body.innerHTML = filtered.map(l =>
-      `<div class="log-line"><span class="log-ts">${escHtml(l.ts)}</span><span class="log-lvl ${l.level}">[${l.level}]</span><span class="log-msg ${l.level}">${escHtml(l.msg)}</span></div>`
-    ).join('');
-    if (document.getElementById('logAutoScroll').checked) {
-      body.scrollTop = body.scrollHeight;
-    }
+    if (!filtered.length) { body.innerHTML = '<div style="color:#4d735e;">[no matching console output]</div>'; return; }
+    body.innerHTML = filtered.map(l => `<div class="log-line"><span class="log-ts">${escHtml(l.ts)}</span><span class="log-lvl ${l.level}">[${l.level}]</span><span class="log-msg ${l.level}">${escHtml(l.msg)}</span></div>`).join('');
+    if (document.getElementById('logAutoScroll').checked) body.scrollTop = body.scrollHeight;
   }
   async function pollLogs() {
-    if (!stateData.is_admin) return;
-    if (document.getElementById('tabAdmin').classList.contains('hidden')) return;
+    if (!stateData.is_admin || document.getElementById('tabAdmin').classList.contains('hidden')) return;
     try {
       const res = await fetch(`/api/admin/logs?since_id=${lastLogId}`, { headers: getHeaders() });
       if (!res.ok) return;
       const data = await res.json();
       if (data.logs && data.logs.length) {
-        for (const item of data.logs) {
-          termLogs.push(item);
-          if (item.id > lastLogId) lastLogId = item.id;
-        }
+        data.logs.forEach(item => { termLogs.push(item); if (item.id > lastLogId) lastLogId = item.id; });
         if (termLogs.length > 800) termLogs = termLogs.slice(-800);
         renderLogs();
       }
@@ -2502,14 +2509,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/admin/logs/clear', { method: 'POST', headers: getHeaders() });
       if (!res.ok) return toast('Access denied');
-      termLogs = [];
-      renderLogs();
-      toast('Terminal logs cleared');
+      termLogs = []; renderLogs(); toast('Terminal logs cleared');
     } catch (e) { toast('Failed to clear logs'); }
   }
   function copyLogs() {
-    const text = termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\\n');
-    navigator.clipboard.writeText(text).then(() => toast('Copied logs to clipboard'));
+    navigator.clipboard.writeText(termLogs.map(l => `${l.ts} [${l.level}] ${l.msg}`).join('\\n')).then(() => toast('Copied logs to clipboard'));
   }
   function reportBadgeHtml(st) {
     if (st === 'solved') return '<span class="badge wl">Solved</span>';
@@ -2525,8 +2529,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const data = await res.json();
       reportsData = data.reports || [];
       const c = data.counts || {};
-      document.getElementById('reportsMeta').textContent =
-        `Total: ${c.total || 0} • Pending: ${c.pending || 0} • Acting: ${c.taking_action || 0} • Solved: ${c.solved || 0} • Useless: ${c.useless || 0}`;
+      document.getElementById('reportsMeta').textContent = `Total: ${c.total || 0} • Pending: ${c.pending || 0} • Acting: ${c.taking_action || 0} • Solved: ${c.solved || 0} • Useless: ${c.useless || 0}`;
       renderReports();
     } catch (e) {}
   }
@@ -2534,22 +2537,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const f = document.getElementById('reportFilter').value;
     const list = reportsData.filter(r => f === 'all' || r.status === f);
     const tbody = document.getElementById('reportRows');
-    if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted);">No reports found</td></tr>';
-      return;
-    }
-    tbody.innerHTML = list.map(r => `
-      <tr style="cursor:pointer;" onclick="openReportModal('${r.report_id}')">
-        <td class="sticky-col mono" style="color:var(--accent); font-weight:700;">${escHtml(r.report_id)}</td>
-        <td><strong>${escHtml(r.reported_against)}</strong></td>
-        <td style="color:var(--text-muted);">${timeAgo(r.created_at)}</td>
-        <td>${reportBadgeHtml(r.status)}</td>
-      </tr>
-    `).join('');
+    if (!list.length) { tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted);">No reports found</td></tr>'; return; }
+    tbody.innerHTML = list.map(r => `<tr style="cursor:pointer;" onclick="openReportModal('${r.report_id}')"><td class="sticky-col mono" style="color:var(--accent); font-weight:700;">${escHtml(r.report_id)}</td><td><strong>${escHtml(r.reported_against)}</strong></td><td style="color:var(--text-muted);">${timeAgo(r.created_at)}</td><td>${reportBadgeHtml(r.status)}</td></tr>`).join('');
   }
   function openReportModal(rid) {
-    const doc = reportsData.find(r => r.report_id === rid);
-    if (!doc) return;
+    const doc = reportsData.find(r => r.report_id === rid); if (!doc) return;
     activeReport = doc;
     document.getElementById('rmId').textContent = doc.report_id;
     document.getElementById('rmTime').textContent = `Filed ${timeAgo(doc.created_at)}${doc.handled_by ? ' • Last updated by ' + doc.handled_by : ''}`;
@@ -2559,43 +2551,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('rmNote').value = doc.admin_note || '';
     document.getElementById('reportModal').classList.remove('hidden');
   }
-  function closeReportModal() {
-    document.getElementById('reportModal').classList.add('hidden');
-    activeReport = null;
-  }
+  function closeReportModal() { document.getElementById('reportModal').classList.add('hidden'); activeReport = null; }
   async function updateReportStatus(status) {
     if (!activeReport) return;
     const admin_note = document.getElementById('rmNote').value.trim();
     try {
-      const res = await fetch('/api/admin/reports/update', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({ report_id: activeReport.report_id, status, admin_note })
-      });
+      const res = await fetch('/api/admin/reports/update', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ report_id: activeReport.report_id, status, admin_note }) });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Update failed');
-      toast(data.message || 'Report updated');
-      closeReportModal();
-      loadReports();
+      toast(data.message || 'Report updated'); closeReportModal(); loadReports();
     } catch (e) { toast('Failed to update report'); }
   }
-  function kickFromReport() {
-    if (!activeReport) return;
-    kickUser(activeReport.reported_against);
-  }
+  function kickFromReport() { if (activeReport) kickUser(activeReport.reported_against); }
   async function deleteActiveReport() {
-    if (!activeReport) return;
-    if (!confirm(`Permanently delete ${activeReport.report_id}?`)) return;
+    if (!activeReport || !confirm(`Permanently delete ${activeReport.report_id}?`)) return;
     try {
-      const res = await fetch(`/api/admin/reports/${encodeURIComponent(activeReport.report_id)}`, {
-        method: 'DELETE',
-        headers: getHeaders()
-      });
+      const res = await fetch(`/api/admin/reports/${encodeURIComponent(activeReport.report_id)}`, { method: 'DELETE', headers: getHeaders() });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Delete failed');
-      toast(data.message || 'Report deleted');
-      closeReportModal();
-      loadReports();
+      toast(data.message || 'Report deleted'); closeReportModal(); loadReports();
     } catch (e) { toast('Failed to delete report'); }
   }
   function switchTab(tab) {
@@ -2605,10 +2579,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('navLeaderboard').classList.toggle('active', tab === 'leaderboard');
     document.getElementById('navAbout').classList.toggle('active', tab === 'about');
     document.getElementById('navAdmin').classList.toggle('active', tab === 'admin');
-    if (tab === 'admin') {
-      pollLogs();
-      loadReports();
-    }
+    if (tab === 'admin') { pollLogs(); loadReports(); loadReviews(); }
   }
   function updateAuthUI(authed) {
     document.getElementById('adminLoginCard').classList.toggle('hidden', authed);
@@ -2622,21 +2593,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch('/api/admin/verify', { method: 'POST', headers: { 'X-Admin-Secret': val } });
       if (!res.ok) { updateAuthUI(false); return toast('Invalid passcode'); }
-      localStorage.setItem('vins_secret', val);
-      document.getElementById('secretInput').value = '';
-      updateAuthUI(true);
-      toast('Admin controls unlocked');
-      loadData();
-      pollLogs();
+      localStorage.setItem('vins_secret', val); document.getElementById('secretInput').value = '';
+      updateAuthUI(true); toast('Admin controls unlocked'); loadData(); pollLogs(); loadReviews();
     } catch (e) { toast('Failed to verify passcode'); }
   }
-  function logoutAdmin() {
-    localStorage.removeItem('vins_secret');
-    updateAuthUI(false);
-    switchTab('leaderboard');
-    toast('Admin controls locked');
-    loadData();
-  }
+  function logoutAdmin() { localStorage.removeItem('vins_secret'); updateAuthUI(false); switchTab('leaderboard'); toast('Admin controls locked'); loadData(); }
   function timeAgo(ts) {
     if (!ts) return 'Never';
     const diff = Math.floor(Date.now() / 1000 - ts);
@@ -2652,72 +2613,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       stateData = data;
       updateAuthUI(Boolean(data.is_admin));
       renderLastTop();
-
       const inGcList = data.members.filter(m => m.in_gc !== false);
       const removedList = data.members.filter(m => m.in_gc === false);
       document.getElementById('kInGc').textContent = inGcList.length;
       document.getElementById('kActive').textContent = inGcList.filter(m => m.weekly_msgs > 0).length;
       document.getElementById('kZero').textContent = inGcList.filter(m => m.weekly_msgs === 0).length;
       document.getElementById('kRemoved').textContent = removedList.length;
-
       if (data.is_admin) {
         const hb = document.getElementById('hostBadge');
-        if (data.host_online) {
-          hb.className = 'status-pill online';
-          hb.textContent = 'Online • ' + data.active_host;
-        } else {
-          hb.className = 'status-pill';
-          hb.textContent = data.active_host ? 'Idle • ' + data.active_host : 'Standby';
-        }
+        hb.className = data.host_online ? 'status-pill online' : 'status-pill';
+        hb.textContent = data.host_online ? 'Online • ' + data.active_host : (data.active_host ? 'Idle • ' + data.active_host : 'Standby');
         const ss = data.last_member_sync_stats || {};
         document.getElementById('syncMeta').textContent = data.last_member_sync_ts
           ? `Last sync: ${timeAgo(data.last_member_sync_ts)} • Scanned: ${ss.scanned || 0} • New: ${ss.added || 0} • Removed: ${ss.removed || 0} • Buffer: ${data.buffered_updates}`
           : `Buffer: ${data.buffered_updates} pending • No full sync recorded yet`;
-
         const qm = document.getElementById('queueMeta');
-        if (data.pending_actions && data.pending_actions.length) {
-          qm.style.display = 'block';
-          qm.className = 'banner active';
-          qm.textContent = 'Queued for phone: ' + data.pending_actions.join(' → ');
-        } else { qm.style.display = 'none'; }
-
+        if (data.pending_actions && data.pending_actions.length) { qm.style.display = 'block'; qm.className = 'banner active'; qm.textContent = 'Queued for phone: ' + data.pending_actions.join(' → '); }
+        else qm.style.display = 'none';
         const qs = document.getElementById('questStatus');
-        if (data.daily_quest && data.daily_quest.game) {
-          const q = data.daily_quest;
-          qs.className = 'banner active';
-          qs.textContent = `Active Quest: ${q.game} • ${q.num_games} game(s) • ${q.min_players}P • ${q.in_gc ? 'Completable in GC' : 'Outside GC Only'}`;
-        } else {
-          qs.className = 'banner';
-          qs.textContent = 'No quest set for today (resets automatically at 5:30 AM IST)';
-        }
-
+        if (data.daily_quest && data.daily_quest.game) { const q = data.daily_quest; qs.className = 'banner active'; qs.textContent = `Active Quest: ${q.game} • ${q.num_games} game(s) • ${q.min_players}P • ${q.in_gc ? 'Completable in GC' : 'Outside GC Only'}`; }
+        else { qs.className = 'banner'; qs.textContent = 'No quest set for today (resets automatically at 5:30 AM IST)'; }
         const gs = document.getElementById('gotdStatus');
-        if (data.gotd && data.gotd.game) {
-          gs.className = 'banner active';
-          gs.textContent = `Active GOTD: ${data.gotd.game} • ${data.gotd.players}P • Live`;
-        } else {
-          gs.className = 'banner';
-          gs.textContent = 'No hourly game set';
-        }
-
+        if (data.gotd && data.gotd.game) { gs.className = 'banner active'; gs.textContent = `Active GOTD: ${data.gotd.game} • ${data.gotd.players}P • Live`; }
+        else { gs.className = 'banner'; gs.textContent = 'No hourly game set'; }
         document.getElementById('setAiLim').value = data.daily_ai_limit;
         document.getElementById('setQuestLim').value = data.daily_quest_user_limit;
         document.getElementById('setQuestCd').value = data.quest_global_cooldown_sec;
         document.getElementById('setReportLim').value = data.daily_report_user_limit || 3;
         document.getElementById('setMaint').value = String(Boolean(data.maintenance_mode));
-        renderChips();
-        loadReports();
+        renderChips(); loadReports(); loadReviews();
       }
       renderTable();
     } catch (e) { toast('Failed to refresh dashboard'); }
   }
   function renderChips() {
-    document.getElementById('adminChips').innerHTML = (stateData.admins || []).map(u =>
-      `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_admin', '${u}')">×</span></div>`
-    ).join('');
-    document.getElementById('wlChips').innerHTML = (stateData.whitelist || []).map(u =>
-      `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_whitelist', '${u}')">×</span></div>`
-    ).join('');
+    document.getElementById('adminChips').innerHTML = (stateData.admins || []).map(u => `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_admin', '${u}')">×</span></div>`).join('');
+    document.getElementById('wlChips').innerHTML = (stateData.whitelist || []).map(u => `<div class="chip"><span>${u}</span><span class="del" onclick="runRoleOp('remove_whitelist', '${u}')">×</span></div>`).join('');
   }
   function renderTable() {
     const q = document.getElementById('searchBox').value.toLowerCase().trim();
@@ -2725,7 +2656,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const isAdmin = Boolean(stateData.is_admin);
     const aiLim = stateData.daily_ai_limit || 40;
     const qLim = stateData.daily_quest_user_limit || 4;
-
     const filtered = (stateData.members || []).filter(m => {
       const low = m.username.toLowerCase();
       if (q && !low.includes(q)) return false;
@@ -2735,188 +2665,53 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (filter === 'removed' && m.in_gc !== false) return false;
       return true;
     });
-
     document.getElementById('memberRows').innerHTML = filtered.map((m, i) => {
       const inGc = m.in_gc !== false;
-      const statusBadge = inGc
-        ? '<span class="badge wl">In GC</span>'
-        : '<span class="badge rem">Removed</span>';
+      const statusBadge = inGc ? '<span class="badge wl">In GC</span>' : '<span class="badge rem">Removed</span>';
       let roleBadge = '<span class="badge idle">Member</span>';
       if (m.role === 'ADMIN') roleBadge = '<span class="badge adm">Admin</span>';
       else if (m.role === 'WHITELIST') roleBadge = '<span class="badge wl">Whitelist</span>';
-
       const canKick = isAdmin && inGc && m.role === 'MEMBER';
-      const actionCell = isAdmin
-        ? `<td>${canKick ? `<button class="btn btn-danger btn-sm" onclick="kickUser('${m.username}')">Kick</button>` : '<span style="color:var(--text-muted); font-size:0.75rem;">—</span>'}</td>`
-        : '';
+      const actionCell = isAdmin ? `<td>${canKick ? `<button class="btn btn-danger btn-sm" onclick="kickUser('${m.username}')">Kick</button>` : '<span style="color:var(--text-muted); font-size:0.75rem;">—</span>'}</td>` : '';
       const aiCell = isAdmin ? `<td class="mono">${m.ai_used || 0}/${aiLim}</td>` : '';
       const qCell = isAdmin ? `<td class="mono">${m.quest_used || 0}/${qLim}</td>` : '';
-
-      return `<tr style="${!inGc ? 'opacity:0.65;' : ''}">
-        <td class="sticky-col"><span style="color:var(--text-muted); margin-right:6px;">${String(i + 1).padStart(2, '0')}</span><strong>${m.username}</strong></td>
-        <td>${statusBadge}</td>
-        <td>${roleBadge}</td>
-        <td><strong>${m.weekly_msgs}</strong></td>
-        <td>${m.total_msgs}</td>
-        ${aiCell}
-        ${qCell}
-        <td style="color:var(--text-muted);">${timeAgo(m.last_seen)}</td>
-        ${actionCell}
-      </tr>`;
+      const spCell = isAdmin ? `<td>${m.spam_warnings || 0}</td>` : '';
+      return `<tr style="${!inGc ? 'opacity:0.65;' : ''}"><td class="sticky-col"><span style="color:var(--text-muted); margin-right:6px;">${String(i + 1).padStart(2, '0')}</span><strong>${m.username}</strong></td><td>${statusBadge}</td><td>${roleBadge}</td><td><strong>${m.weekly_msgs}</strong></td><td>${m.total_msgs}</td>${aiCell}${qCell}${spCell}<td style="color:var(--text-muted);">${timeAgo(m.last_seen)}</td>${actionCell}</tr>`;
     }).join('');
   }
   async function triggerAction(type, extra = {}) {
     try {
-      const res = await fetch('/api/admin/action', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ type, ...extra })
-      });
+      const res = await fetch('/api/admin/action', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ type, ...extra }) });
       const data = await res.json();
       if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'Queued for phone');
-      loadData();
+      toast(data.message || 'Queued for phone'); loadData();
     } catch (e) { toast('Failed to queue action'); }
   }
-  function kickUser(username) {
-    if (!confirm(`Queue remote kick for ${username}?`)) return;
-    triggerAction('kick', { target: username });
-  }
-  function sendAnnouncement() {
-    const inp = document.getElementById('announceText');
-    const msg = inp.value.trim();
-    if (!msg) return toast('Enter an announcement message');
-    inp.value = '';
-    triggerAction('announce', { message: msg });
-  }
-  function createCustomGame() {
-    const game = document.getElementById('cgGame').value.trim();
-    const players = parseInt(document.getElementById('cgPlayers').value || '4', 10);
-    const options = document.getElementById('cgOptions').value.trim();
-    if (!game) return toast('Enter game name');
-    triggerAction('create_game', { game, players, options });
-  }
-  async function resetWeeklyNow() {
-    if (!confirm('Reset ALL weekly message counters to 0 right now?')) return;
-    try {
-      const res = await fetch('/api/admin/reset_weekly', { method: 'POST', headers: getHeaders() });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'Weekly counters reset');
-      loadData();
-    } catch (e) { toast('Reset failed'); }
-  }
+  function kickUser(username) { if (!confirm(`Queue remote kick for ${username}?`)) return; triggerAction('kick', { target: username }); }
+  function sendAnnouncement() { const inp = document.getElementById('announceText'); const msg = inp.value.trim(); if (!msg) return toast('Enter an announcement message'); inp.value = ''; triggerAction('announce', { message: msg }); }
+  function createCustomGame() { const game = document.getElementById('cgGame').value.trim(); const players = parseInt(document.getElementById('cgPlayers').value || '4', 10); const options = document.getElementById('cgOptions').value.trim(); if (!game) return toast('Enter game name'); triggerAction('create_game', { game, players, options }); }
+  async function resetWeeklyNow() { if (!confirm('Reset ALL weekly message counters to 0 right now?')) return; try { const res = await fetch('/api/admin/reset_weekly', { method: 'POST', headers: getHeaders() }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); toast(data.message || 'Weekly counters reset'); loadData(); } catch (e) { toast('Reset failed'); } }
   async function saveSettings() {
     const daily_ai_limit = parseInt(document.getElementById('setAiLim').value || '40', 10);
     const daily_quest_user_limit = parseInt(document.getElementById('setQuestLim').value || '4', 10);
     const quest_global_cooldown_sec = parseFloat(document.getElementById('setQuestCd').value || '90');
     const daily_report_user_limit = parseInt(document.getElementById('setReportLim').value || '3', 10);
     const maintenance_mode = document.getElementById('setMaint').value === 'true';
-    try {
-      const res = await fetch('/api/admin/settings', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ daily_ai_limit, daily_quest_user_limit, quest_global_cooldown_sec, daily_report_user_limit, maintenance_mode })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'Settings saved');
-      loadData();
-    } catch (e) { toast('Failed to save settings'); }
+    try { const res = await fetch('/api/admin/settings', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ daily_ai_limit, daily_quest_user_limit, quest_global_cooldown_sec, daily_report_user_limit, maintenance_mode }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); toast(data.message || 'Settings saved'); loadData(); } catch (e) { toast('Failed to save settings'); }
   }
   async function resetLimits() {
     const target = document.getElementById('resetUser').value.replace(/^@/, '').trim();
     const kind = document.getElementById('resetKind').value;
     const scope = target ? 'user' : 'all';
     if (scope === 'all' && !confirm(`Reset ${kind.toUpperCase()} limits for ALL users?`)) return;
-    try {
-      const res = await fetch('/api/admin/reset_limits', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ scope, target, kind })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      document.getElementById('resetUser').value = '';
-      toast(data.message || 'Limits reset');
-      loadData();
-    } catch (e) { toast('Failed to reset limits'); }
+    try { const res = await fetch('/api/admin/reset_limits', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ scope, target, kind }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); document.getElementById('resetUser').value = ''; toast(data.message || 'Limits reset'); loadData(); } catch (e) { toast('Failed to reset limits'); }
   }
-  async function saveGotd() {
-    const raw_args = document.getElementById('gotdInput').value.trim();
-    if (!raw_args) return toast('Enter game, players, and optional settings');
-    try {
-      const res = await fetch('/api/admin/gotd', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ op: 'set', raw_args })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'GOTD updated');
-      loadData();
-    } catch (e) { toast('Failed to set GOTD'); }
-  }
-  async function clearGotd() {
-    try {
-      const res = await fetch('/api/admin/gotd', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ op: 'clear' })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      document.getElementById('gotdInput').value = '';
-      toast(data.message || 'GOTD disabled');
-      loadData();
-    } catch (e) { toast('Failed to clear GOTD'); }
-  }
-  async function saveQuest() {
-    const game = document.getElementById('qGame').value.trim();
-    const in_gc = document.getElementById('qWhere').value === 'gc';
-    const num_games = parseInt(document.getElementById('qCount').value || '2', 10);
-    const rawPlayers = document.getElementById('qPlayers').value.trim();
-    const min_players = rawPlayers ? parseInt(rawPlayers, 10) : null;
-    if (!game) return toast('Enter quest game name');
-    try {
-      const res = await fetch('/api/admin/quest', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ op: 'set', game, num_games, min_players, in_gc })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'Quest updated');
-      loadData();
-    } catch (e) { toast('Failed to set quest'); }
-  }
-  async function clearQuest() {
-    try {
-      const res = await fetch('/api/admin/quest', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ op: 'clear' })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      document.getElementById('qGame').value = '';
-      document.getElementById('qPlayers').value = '';
-      toast(data.message || 'Quest cleared');
-      loadData();
-    } catch (e) { toast('Failed to clear quest'); }
-  }
-  async function runRoleOp(op, target) {
-    try {
-      const res = await fetch('/api/admin/role', {
-        method: 'POST', headers: getHeaders(),
-        body: JSON.stringify({ op, target })
-      });
-      const data = await res.json();
-      if (!res.ok) return toast(data.detail || 'Access denied');
-      toast(data.message || 'Updated');
-      loadData();
-    } catch (e) { toast('Command failed'); }
-  }
-  function modifyRole(op) {
-    const inp = document.getElementById('roleInput');
-    const val = inp.value.replace(/^@/, '').trim();
-    if (!val) return toast('Enter a username first');
-    inp.value = '';
-    runRoleOp(op, val);
-  }
+  async function saveGotd() { const raw_args = document.getElementById('gotdInput').value.trim(); if (!raw_args) return toast('Enter game, players, and optional settings'); try { const res = await fetch('/api/admin/gotd', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ op: 'set', raw_args }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); toast(data.message || 'GOTD updated'); loadData(); } catch (e) { toast('Failed to set GOTD'); } }
+  async function clearGotd() { try { const res = await fetch('/api/admin/gotd', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ op: 'clear' }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); document.getElementById('gotdInput').value = ''; toast(data.message || 'GOTD disabled'); loadData(); } catch (e) { toast('Failed to clear GOTD'); } }
+  async function saveQuest() { const game = document.getElementById('qGame').value.trim(); const in_gc = document.getElementById('qWhere').value === 'gc'; const num_games = parseInt(document.getElementById('qCount').value || '2', 10); const rawPlayers = document.getElementById('qPlayers').value.trim(); const min_players = rawPlayers ? parseInt(rawPlayers, 10) : null; if (!game) return toast('Enter quest game name'); try { const res = await fetch('/api/admin/quest', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ op: 'set', game, num_games, min_players, in_gc }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); toast(data.message || 'Quest updated'); loadData(); } catch (e) { toast('Failed to set quest'); } }
+  async function clearQuest() { try { const res = await fetch('/api/admin/quest', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ op: 'clear' }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); document.getElementById('qGame').value = ''; document.getElementById('qPlayers').value = ''; toast(data.message || 'Quest cleared'); loadData(); } catch (e) { toast('Failed to clear quest'); } }
+  async function runRoleOp(op, target) { try { const res = await fetch('/api/admin/role', { method: 'POST', headers: getHeaders(), body: JSON.stringify({ op, target }) }); const data = await res.json(); if (!res.ok) return toast(data.detail || 'Access denied'); toast(data.message || 'Updated'); loadData(); } catch (e) { toast('Command failed'); } }
+  function modifyRole(op) { const inp = document.getElementById('roleInput'); const val = inp.value.replace(/^@/, '').trim(); if (!val) return toast('Enter a username first'); inp.value = ''; runRoleOp(op, val); }
   loadData();
   setInterval(loadData, 15000);
   setInterval(pollLogs, 2500);
@@ -2980,15 +2775,11 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
             if authed:
                 item["ai_used"] = int(m.get("ai_daily_used", 0)) if m.get("ai_day_key") == ai_day else 0
                 item["quest_used"] = int(m.get("quest_daily_used", 0)) if m.get("quest_day_key") == q_day else 0
+                item["spam_warnings"] = int(m.get("spam_warnings", 0))
             members.append(item)
 
     if not authed:
-        return {
-            "bot": BOT_NAME,
-            "is_admin": False,
-            "last_week_top10": cfg.get("last_week_top10"),
-            "members": members,
-        }
+        return {"bot": BOT_NAME, "is_admin": False, "last_week_top10": cfg.get("last_week_top10"), "members": members}
 
     now = time.time()
     host_online = bool(active_host["device_id"] and (now - active_host["last_seen"]) <= HOST_TIMEOUT_SEC)
@@ -3015,6 +2806,61 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
         "members": members,
         "buffered_updates": len(pending_updates),
     }
+
+
+@app.get("/api/admin/reviews")
+def api_admin_reviews(x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    if ai_reviews_col is None:
+        return {"reviews": []}
+    docs = list(
+        ai_reviews_col.find({}, {"_id": 0})
+        .sort([("ai_cooldown_until", -1), ("strikes", -1), ("spam_warnings", -1)])
+        .limit(200)
+    )
+    return {"reviews": docs}
+
+
+@app.post("/api/admin/reviews/action")
+def api_admin_reviews_action(payload: ReviewActionPayload, x_admin_secret: str = Header(default="")):
+    verify_admin_token(x_admin_secret)
+    target = payload.username.lstrip("@").strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="USERNAME REQUIRED")
+    key = target.lower()
+    now = time.time()
+    act = payload.action
+
+    if act == "clear_cooldown":
+        if ai_reviews_col is not None:
+            ai_reviews_col.update_one({"_id": key}, {"$set": {"ai_cooldown_until": 0.0, "review_status": "cleared"}}, upsert=True)
+        return {"status": "ok", "message": f"Cleared AI cooldown for {target}"}
+
+    if act == "cooldown_4h":
+        if ai_reviews_col is not None:
+            ai_reviews_col.update_one({"_id": key}, {"$set": {"username": target, "ai_cooldown_until": now + 4 * 3600, "review_status": "cooldown"}}, upsert=True)
+        return {"status": "ok", "message": f"Applied 4h AI cooldown to {target}"}
+
+    if act == "cooldown_12h":
+        if ai_reviews_col is not None:
+            ai_reviews_col.update_one({"_id": key}, {"$set": {"username": target, "ai_cooldown_until": now + 12 * 3600, "review_status": "cooldown"}}, upsert=True)
+        return {"status": "ok", "message": f"Applied 12h AI cooldown to {target}"}
+
+    if act == "reset_strikes":
+        if ai_reviews_col is not None:
+            ai_reviews_col.update_one({"_id": key}, {"$set": {"strikes": 0, "spam_warnings": 0, "ai_cooldown_until": 0.0, "review_status": "reset"}}, upsert=True)
+        return {"status": "ok", "message": f"Reset strikes & spam warnings for {target}"}
+
+    if act == "warn_gc":
+        msg = payload.note.strip() or f"⚠️ Admin warning for {target}: keep AI prompts & chat messages respectful and spam-free."
+        enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(msg)})
+        return {"status": "ok", "message": f"Queued GC warning for {target}"}
+
+    if act == "kick":
+        enqueue_dashboard_action({"type": "kick", "targets": [target]})
+        return {"status": "ok", "message": f"Queued kick for {target}"}
+
+    raise HTTPException(status_code=400, detail="INVALID REVIEW ACTION")
 
 
 @app.post("/api/admin/action")
@@ -3426,6 +3272,7 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
 
     buffer_activity(event.sender)
     chat_history.append(f"{event.sender}: {event.text}")
+    spam_warn = track_and_warn_message_spam(event.sender, event.text)
 
     gotd_msg, gotd_action = check_hourly_gotd_trigger()
     daily_sync_action = {"type": "sync_members"} if should_trigger_daily_member_sync() else None
@@ -3433,43 +3280,32 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
     scheduled_action = gotd_action or daily_sync_action or queued_action
 
     if not event.is_trigger:
-        if gotd_msg:
-            paginated = paginate_reply(gotd_msg)
+        non_trigger_parts = [p for p in (spam_warn, gotd_msg) if p]
+        if non_trigger_parts:
+            paginated = paginate_reply("\n".join(non_trigger_parts))
             return {
                 "reply": paginated[0] if paginated else None,
                 "replies": paginated,
                 "action": scheduled_action,
-                "status": "gotd_scheduled",
+                "status": "spam_or_gotd",
             }
-        return {
-            "reply": None,
-            "replies": [],
-            "action": scheduled_action,
-            "status": "logged",
-        }
+        return {"reply": None, "replies": [], "action": scheduled_action, "status": "logged"}
 
     if is_on_cooldown(event.text):
-        return {
-            "reply": None,
-            "replies": [],
-            "action": scheduled_action,
-            "status": "cooldown",
-        }
+        return {"reply": None, "replies": [], "action": scheduled_action, "status": "cooldown"}
 
     raw_reply, action = process_command(event.sender, event.text)
     final_action = action or scheduled_action
 
-    if not raw_reply and not final_action:
+    reply_parts = [p for p in (spam_warn, raw_reply, gotd_msg) if p]
+    combined_reply = "\n".join(reply_parts)
+
+    if not combined_reply and not final_action:
         return {"reply": None, "replies": [], "action": None, "status": "ignored"}
 
-    if gotd_msg and raw_reply:
-        raw_reply = f"{raw_reply}\n{gotd_msg}"
-    elif gotd_msg and not raw_reply:
-        raw_reply = gotd_msg
-
-    paginated = paginate_reply(raw_reply) if raw_reply else []
-    if raw_reply:
-        chat_history.append(f"{BOT_NAME}: {raw_reply}")
+    paginated = paginate_reply(combined_reply) if combined_reply else []
+    if combined_reply:
+        chat_history.append(f"{BOT_NAME}: {combined_reply}")
 
     return {
         "reply": paginated[0] if paginated else None,
