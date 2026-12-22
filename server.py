@@ -60,7 +60,7 @@ QUEST_REFRESH_REPLIES = [
 ]
 
 QUEST_NOT_IN_GC_REPLIES = [
-    "🚫 Nice try, but today's {game} quest ({games}x) can't be completed in a private GC! Plato wants DM/Public/Ranked/Quick-Play for this one.",
+    "🚫 ohh ho, but today's {game} quest ({games}x) can't be completed in a private GC! Plato wants DM/Public/Ranked/Quick-Play for this one.",
     "🚷 Can't cheese this one here! Today's {game} quest ({games}x) has to be played outside the GC (Public/DM/Ranked).",
     "🎭 Plato said 'not in private groups' for today's {game} quest ({games}x)—go conquer Public rooms or Quick-Play!",
 ]
@@ -169,6 +169,7 @@ last_flush_ts = time.time()
 last_sync_request_ts = 0.0
 last_gotd_request_ts = 0.0
 last_quest_run_ts = 0.0
+reset_cycle_lock = threading.Lock()
 
 # --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
 ai_usage_lock = threading.Lock()
@@ -587,7 +588,101 @@ def get_latest_530am_ist() -> float:
     return target.timestamp()
 
 
-def ensure_db_initialized_and_check_reset():
+def _format_week_window_label(reset_boundary_ts: float) -> str:
+    end_dt = datetime.fromtimestamp(reset_boundary_ts, tz=IST)
+    start_dt = end_dt - timedelta(days=7)
+    return f"{start_dt.strftime('%d %b')} - {end_dt.strftime('%d %b %Y')} (5PM IST)"
+
+
+def _capture_last_week_top10_snapshot(reset_boundary_ts: float, now_ts: float) -> dict:
+    """Builds the Top 10 snapshot from current weekly_msgs before resetting counters."""
+    entries = []
+    if members_col is not None:
+        docs = list(
+            members_col.find(
+                {"in_gc": {"$ne": False}, "weekly_msgs": {"$gt": 0}},
+                {"_id": 0, "username": 1, "weekly_msgs": 1},
+            )
+            .sort([("weekly_msgs", -1), ("username", 1)])
+            .limit(10)
+        )
+        entries = [
+            {
+                "rank": idx,
+                "username": d.get("username", ""),
+                "weekly_msgs": int(d.get("weekly_msgs", 0)),
+            }
+            for idx, d in enumerate(docs, start=1)
+            if d.get("username")
+        ]
+
+    return {
+        "cycle_end_ts": reset_boundary_ts,
+        "window_label": _format_week_window_label(reset_boundary_ts),
+        "saved_at": now_ts,
+        "entries": entries,
+    }
+
+
+def format_last_week_top10_message(snapshot: dict | None, announce: bool = False) -> str:
+    if not snapshot or not snapshot.get("entries"):
+        return "📭 No saved Top 10 from last week yet!"
+    window = snapshot.get("window_label") or "Previous Week"
+    board = " ♨︎ ".join(
+        f"{e.get('rank', i)}. {e['username']} ({e['weekly_msgs']})"
+        for i, e in enumerate(snapshot["entries"][:10], start=1)
+    )
+    if announce:
+        return f"🏆 Weekly msgs count Reset! 🔥 Last Week's Top 10 ({window}):\n\n{board}"
+    return f"🏆 Last Week's Top 10 ({window}):\n\n{board}"
+
+
+def _queue_weekly_top10_announcement(snapshot: dict):
+    msg = format_last_week_top10_message(snapshot, announce=True)
+    pages = paginate_reply(msg)
+    if pages:
+        enqueue_dashboard_action({"type": "announce", "messages": pages})
+
+
+def _flush_pending_before_weekly_reset():
+    """Flushes buffered weekly counts into MongoDB before snapshotting & zeroing."""
+    global last_flush_ts
+    if members_col is None:
+        return
+    with buffer_lock:
+        if not pending_updates:
+            return
+        batch = dict(pending_updates)
+        pending_updates.clear()
+        last_flush_ts = time.time()
+
+    try:
+        ops = [
+            UpdateOne(
+                {"_id": key},
+                {
+                    "$set": {"username": data["username"], "last_seen": data["last_seen"], "in_gc": True},
+                    "$inc": {"weekly_msgs": data["count"], "total_msgs": data["count"]},
+                },
+                upsert=True,
+            )
+            for key, data in batch.items()
+        ]
+        if ops:
+            members_col.bulk_write(ops, ordered=False)
+    except Exception as e:
+        print("Pre-reset MongoDB flush error:", e)
+        with buffer_lock:
+            for key, data in batch.items():
+                existing = pending_updates.get(key)
+                if existing:
+                    existing["count"] += data["count"]
+                    existing["last_seen"] = max(existing["last_seen"], data["last_seen"])
+                else:
+                    pending_updates[key] = data
+
+
+def ensure_db_initialized_and_check_reset(allow_announce: bool = True):
     if config_col is None or members_col is None:
         return
 
@@ -601,6 +696,8 @@ def ensure_db_initialized_and_check_reset():
             "admins": DEFAULT_ADMINS,
             "whitelist": DEFAULT_ADMINS.copy(),
             "last_reset_ts": latest_reset_boundary,
+            "last_week_top10": None,
+            "last_week_top10_announced_ts": 0.0,
             "last_member_sync_date": "",
             "last_member_sync_ts": 0.0,
             "last_member_sync_stats": {"scanned": 0, "added": 0, "removed": 0},
@@ -617,23 +714,50 @@ def ensure_db_initialized_and_check_reset():
         })
         return
 
-    updates = {}
-    if cfg.get("last_reset_ts", 0) < latest_reset_boundary:
-        members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
-        updates["last_reset_ts"] = latest_reset_boundary
-        print("Weekly message counters reset for Tuesday 5:00 PM IST!")
+    with reset_cycle_lock:
+        cfg = config_col.find_one({"_id": "bot_config"}) or cfg
+        updates = {}
+        snapshot_to_announce = None
+        now_ts = time.time()
 
-    if cfg.get("last_quest_reset_ts", 0) < latest_quest_boundary:
-        updates["daily_quest"] = None
-        updates["last_quest_reset_ts"] = latest_quest_boundary
-        with quest_usage_lock:
-            quest_usage_cache.clear()
-        with report_usage_lock:
-            report_usage_cache.clear()
-        print("Daily quest, !quest & !report counters reset for 5:30 AM IST!")
+        if cfg.get("last_reset_ts", 0) < latest_reset_boundary:
+            _flush_pending_before_weekly_reset()
+            snapshot = _capture_last_week_top10_snapshot(latest_reset_boundary, now_ts)
+            members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
+            updates["last_reset_ts"] = latest_reset_boundary
+            updates["last_week_top10"] = snapshot
+            if allow_announce and snapshot.get("entries"):
+                updates["last_week_top10_announced_ts"] = latest_reset_boundary
+                snapshot_to_announce = snapshot
+            print(
+                f"Weekly message counters reset for Tuesday 5:00 PM IST! "
+                f"Top 10 ({len(snapshot.get('entries', []))} entries)."
+            )
+        elif (
+            allow_announce
+            and cfg.get("last_week_top10")
+            and float(cfg.get("last_week_top10_announced_ts", 0.0)) < latest_reset_boundary
+            and cfg["last_week_top10"].get("cycle_end_ts") == latest_reset_boundary
+        ):
+            snapshot = cfg["last_week_top10"]
+            if snapshot.get("entries"):
+                updates["last_week_top10_announced_ts"] = latest_reset_boundary
+                snapshot_to_announce = snapshot
 
-    if updates:
-        config_col.update_one({"_id": "bot_config"}, {"$set": updates})
+        if cfg.get("last_quest_reset_ts", 0) < latest_quest_boundary:
+            updates["daily_quest"] = None
+            updates["last_quest_reset_ts"] = latest_quest_boundary
+            with quest_usage_lock:
+                quest_usage_cache.clear()
+            with report_usage_lock:
+                report_usage_cache.clear()
+            print("Daily quest, !quest & !report counters reset for 5:30 AM IST!")
+
+        if updates:
+            config_col.update_one({"_id": "bot_config"}, {"$set": updates})
+
+        if snapshot_to_announce is not None:
+            _queue_weekly_top10_announcement(snapshot_to_announce)
 
 
 def flush_activity_buffer(force: bool = False):
@@ -651,7 +775,7 @@ def flush_activity_buffer(force: bool = False):
         last_flush_ts = time.time()
 
     try:
-        ensure_db_initialized_and_check_reset()
+        ensure_db_initialized_and_check_reset(allow_announce=True)
         ops = [
             UpdateOne(
                 {"_id": key},
@@ -774,17 +898,19 @@ def get_config() -> dict:
             "admins": DEFAULT_ADMINS,
             "whitelist": DEFAULT_ADMINS,
             "daily_quest": None,
+            "last_week_top10": None,
             "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
             "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
             "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
             "daily_report_user_limit": DEFAULT_DAILY_REPORT_USER_LIMIT,
             "maintenance_mode": False,
         }
-    ensure_db_initialized_and_check_reset()
+    ensure_db_initialized_and_check_reset(allow_announce=True)
     return config_col.find_one({"_id": "bot_config"}) or {
         "admins": DEFAULT_ADMINS,
         "whitelist": DEFAULT_ADMINS,
         "daily_quest": None,
+        "last_week_top10": None,
         "daily_ai_limit": DEFAULT_DAILY_AI_LIMIT,
         "daily_quest_user_limit": DEFAULT_DAILY_QUEST_USER_LIMIT,
         "quest_global_cooldown_sec": DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC,
@@ -1075,7 +1201,7 @@ def parse_setquest_args(arg: str) -> tuple[dict | None, str | None]:
 def save_daily_quest(quest_doc: dict | None, set_by: str = "Admin") -> dict | None:
     if config_col is None:
         return quest_doc
-    ensure_db_initialized_and_check_reset()
+    ensure_db_initialized_and_check_reset(allow_announce=True)
     latest_quest_boundary = get_latest_530am_ist()
     if quest_doc is None:
         config_col.update_one(
@@ -1215,6 +1341,11 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             f" AI Limit for {target} ⚡\nUsed: {used}/{ai_limit} • Remaining: {remaining}\n◈ Resets daily at 1:30PM IST",
             None,
         )
+
+    if cmd in ("lasttop", "lastweek"):
+        if arg:
+            return f"⚠️ Usage: !{cmd}", None
+        return format_last_week_top10_message(cfg.get("last_week_top10"), announce=False), None
 
     if cmd in ("stats", "top"):
         if members_col is None:
@@ -1437,7 +1568,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !report, !checkreport, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n"
+            "!quest, !lasttop, !report, !checkreport, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n"
             "💎Admins: !treports, !setquest, !gotd, !cgame, !accfrs, !invite"
         ), None
 
@@ -1659,6 +1790,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .badge.wl { background: var(--accent-dim); color: var(--accent); border: 1px solid rgba(52, 211, 153, 0.35); }
   .badge.idle { background: rgba(158, 179, 166, 0.12); color: var(--text-muted); border: 1px solid var(--border); }
   .badge.rem { background: var(--red-dim); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.35); }
+  .last-top-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+  @media (min-width: 640px) {
+    .last-top-grid { grid-template-columns: repeat(5, 1fr); }
+  }
+  .last-top-item {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .last-top-rank { font-size: 0.7rem; font-weight: 700; color: var(--amber); }
+  .last-top-name { font-size: 0.85rem; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .last-top-count { font-size: 0.75rem; color: var(--accent); font-weight: 600; }
   .status-pill {
     display: inline-flex; align-items: center; gap: 6px;
     font-size: 0.76rem; font-weight: 600; padding: 4px 10px;
@@ -1852,6 +2003,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <div class="card-header">
         <div>
+          <div class="card-title">Last Week's Top 10 Senders</div>
+          <div class="card-sub" id="lastTopMeta">Saved automatically on Tuesday 5:00 PM IST reset (!lasttop)</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="copyLastTop()">Copy Board</button>
+      </div>
+      <div class="last-top-grid" id="lastTopGrid">
+        <div style="color:var(--text-muted); font-size:0.84rem;">No saved Top 10 from last week yet.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <div>
           <div class="card-title">Weekly Messages Leaderboard &amp; Roster</div>
           <div class="card-sub">Resets every Tuesday at 5:00 PM IST</div>
         </div>
@@ -1904,6 +2068,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!quest</div>
           <div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div>
+        </div>
+        <div class="cmd-item">
+          <div class="cmd-syntax mono">!lasttop / !lastweek</div>
+          <div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div>
         </div>
         <div class="cmd-item">
           <div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div>
@@ -2238,7 +2406,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div id="toast"></div>
 
 <script>
-  let stateData = { members: [], admins: [], whitelist: [], daily_quest: null, is_admin: false };
+  let stateData = { members: [], admins: [], whitelist: [], daily_quest: null, last_week_top10: null, is_admin: false };
   let termLogs = [];
   let lastLogId = 0;
   let logFilter = 'ALL';
@@ -2258,6 +2426,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   function escHtml(s) {
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function renderLastTop() {
+    const snap = stateData.last_week_top10;
+    const meta = document.getElementById('lastTopMeta');
+    const grid = document.getElementById('lastTopGrid');
+    const entries = (snap && Array.isArray(snap.entries)) ? snap.entries.slice(0, 10) : [];
+    if (!entries.length) {
+      meta.textContent = 'Saved automatically on Tuesday 5:00 PM IST reset (!lasttop)';
+      grid.innerHTML = '<div style="color:var(--text-muted); font-size:0.84rem;">No saved Top 10 from last week yet.</div>';
+      return;
+    }
+    meta.textContent = `Window: ${snap.window_label || 'Previous Week'} • Command: !lasttop`;
+    grid.innerHTML = entries.map((e, i) => `
+      <div class="last-top-item">
+        <div class="last-top-rank">#${e.rank || (i + 1)}</div>
+        <div class="last-top-name" title="${escHtml(e.username)}">${escHtml(e.username)}</div>
+        <div class="last-top-count">${e.weekly_msgs} msgs</div>
+      </div>
+    `).join('');
+  }
+  function copyLastTop() {
+    const snap = stateData.last_week_top10;
+    const entries = (snap && Array.isArray(snap.entries)) ? snap.entries.slice(0, 10) : [];
+    if (!entries.length) return toast('No saved Top 10 to copy');
+    const board = entries.map((e, i) => `${e.rank || (i + 1)}. ${e.username} (${e.weekly_msgs})`).join(' ♨︎ ');
+    const text = `🏆 Last Week's Top 10 (${snap.window_label || 'Previous Week'}): ${board}`;
+    navigator.clipboard.writeText(text).then(() => toast('Copied last week Top 10'));
   }
   function setLogFilter(lvl) {
     logFilter = lvl;
@@ -2456,6 +2651,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const data = await res.json();
       stateData = data;
       updateAuthUI(Boolean(data.is_admin));
+      renderLastTop();
 
       const inGcList = data.members.filter(m => m.in_gc !== false);
       const removedList = data.members.filter(m => m.in_gc === false);
@@ -2787,7 +2983,12 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
             members.append(item)
 
     if not authed:
-        return {"bot": BOT_NAME, "is_admin": False, "members": members}
+        return {
+            "bot": BOT_NAME,
+            "is_admin": False,
+            "last_week_top10": cfg.get("last_week_top10"),
+            "members": members,
+        }
 
     now = time.time()
     host_online = bool(active_host["device_id"] and (now - active_host["last_seen"]) <= HOST_TIMEOUT_SEC)
@@ -2800,6 +3001,7 @@ def api_dashboard(x_admin_secret: str = Header(default="")):
         "admins": cfg.get("admins", []),
         "whitelist": cfg.get("whitelist", []),
         "daily_quest": cfg.get("daily_quest"),
+        "last_week_top10": cfg.get("last_week_top10"),
         "gotd": cfg.get("gotd"),
         "daily_ai_limit": ai_lim,
         "daily_quest_user_limit": q_lim,
@@ -2925,10 +3127,28 @@ def api_admin_reset_limits(payload: ResetLimitsPayload, x_admin_secret: str = He
 @app.post("/api/admin/reset_weekly")
 def api_admin_reset_weekly(x_admin_secret: str = Header(default="")):
     verify_admin_token(x_admin_secret)
-    if members_col is None:
+    if members_col is None or config_col is None:
         raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
-    members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
-    return {"status": "ok", "message": "All weekly message counters reset to 0"}
+    now_ts = time.time()
+    latest_reset_boundary = get_latest_tuesday_5pm_ist()
+    with reset_cycle_lock:
+        _flush_pending_before_weekly_reset()
+        snapshot = _capture_last_week_top10_snapshot(latest_reset_boundary, now_ts)
+        members_col.update_many({}, {"$set": {"weekly_msgs": 0}})
+        config_col.update_one(
+            {"_id": "bot_config"},
+            {
+                "$set": {
+                    "last_reset_ts": latest_reset_boundary,
+                    "last_week_top10": snapshot,
+                    "last_week_top10_announced_ts": latest_reset_boundary,
+                }
+            },
+            upsert=True,
+        )
+        if snapshot.get("entries"):
+            _queue_weekly_top10_announcement(snapshot)
+    return {"status": "ok", "message": "Saved last week's Top 10, reset weekly counters, and queued GC announcement"}
 
 
 @app.post("/api/admin/gotd")
@@ -2978,7 +3198,7 @@ def api_admin_role(payload: RoleOpPayload, x_admin_secret: str = Header(default=
     verify_admin_token(x_admin_secret)
     if config_col is None:
         raise HTTPException(status_code=503, detail="MONGODB NOT CONNECTED")
-    ensure_db_initialized_and_check_reset()
+    ensure_db_initialized_and_check_reset(allow_announce=True)
     op = payload.op
     target = payload.target.lstrip("@").strip()
     if not target:
@@ -3097,6 +3317,7 @@ def poll_actions(device_id: str = "", x_bot_secret: str = Header(default="")):
     if device_id:
         active_host["device_id"] = device_id
         active_host["last_seen"] = time.time()
+    ensure_db_initialized_and_check_reset(allow_announce=True)
     action = pop_dashboard_action()
     return {"action": action}
 
@@ -3123,7 +3344,7 @@ def sync_members(payload: MemberSyncPayload, x_bot_secret: str = Header(default=
     if members_col is None or config_col is None:
         return {"status": "no_db"}
 
-    ensure_db_initialized_and_check_reset()
+    ensure_db_initialized_and_check_reset(allow_announce=True)
     now_ts = time.time()
     scanned_ids = set()
     ops = []
