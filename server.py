@@ -37,6 +37,8 @@ MAX_PAGINATED_PARTS = 6
 IST = timezone(timedelta(hours=5, minutes=30))
 FLUSH_INTERVAL_SEC = 60.0
 PROFILE_CACHE_TTL_SEC = 6 * 3600
+RATE_PROFILE_WINDOW_SEC = 6 * 3600
+RATE_PROFILE_MAX_SUCCESS_USES = 2
 
 AI_ABUSE_STRIKE_LIMIT = 4
 AI_ABUSE_COOLDOWN_SEC = 4 * 3600
@@ -201,6 +203,9 @@ user_recent_words: dict[str, deque] = {}
 user_spam_warn_ts: dict[str, float] = {}
 user_ai_loop_hist: dict[str, deque] = {}
 
+rate_profile_lock = threading.Lock()
+user_rate_profile_success_ts: dict[str, list[float]] = {}
+
 ai_usage_lock = threading.Lock()
 ai_usage_cache: dict[str, tuple[str, int]] = {}
 
@@ -209,6 +214,54 @@ quest_usage_cache: dict[str, tuple[str, int]] = {}
 
 report_usage_lock = threading.Lock()
 report_usage_cache: dict[str, tuple[str, int]] = {}
+
+
+def get_rate_profile_quota_status(username: str, now_ts: float | None = None) -> tuple[bool, int, int]:
+    """Returns (allowed, used_in_6h, retry_after_sec) based on successful runs."""
+    key = (username or "").lower().strip()
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - RATE_PROFILE_WINDOW_SEC
+
+    with rate_profile_lock:
+        ts_list = [t for t in user_rate_profile_success_ts.get(key, []) if t > cutoff]
+        if not ts_list and profiles_col is not None:
+            doc = profiles_col.find_one({"_id": key}, {"success_uses_ts": 1}) or {}
+            ts_list = [float(t) for t in (doc.get("success_uses_ts") or []) if float(t) > cutoff]
+        user_rate_profile_success_ts[key] = ts_list
+
+        used = len(ts_list)
+        if used >= RATE_PROFILE_MAX_SUCCESS_USES:
+            oldest = min(ts_list)
+            retry_after = max(1, int((oldest + RATE_PROFILE_WINDOW_SEC) - now))
+            return False, used, retry_after
+        return True, used, 0
+
+
+def record_successful_rate_profile_use(username: str, now_ts: float | None = None) -> int:
+    """Records one successful profile rating use and returns the updated 6h count."""
+    key = (username or "").lower().strip()
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - RATE_PROFILE_WINDOW_SEC
+
+    with rate_profile_lock:
+        ts_list = [t for t in user_rate_profile_success_ts.get(key, []) if t > cutoff]
+        if not ts_list and profiles_col is not None:
+            doc = profiles_col.find_one({"_id": key}, {"success_uses_ts": 1}) or {}
+            ts_list = [float(t) for t in (doc.get("success_uses_ts") or []) if float(t) > cutoff]
+        ts_list.append(now)
+        user_rate_profile_success_ts[key] = ts_list
+        used = len(ts_list)
+
+    if profiles_col is not None:
+        try:
+            profiles_col.update_one(
+                {"_id": key},
+                {"$set": {"success_uses_ts": ts_list}},
+                upsert=True,
+            )
+        except Exception as e:
+            print("Rate profile quota MongoDB update error:", e)
+    return used
 
 
 def is_prompt_injection(text: str) -> bool:
@@ -1226,14 +1279,14 @@ class ResetLimitsPayload(BaseModel):
 
 class ReportUpdatePayload(BaseModel):
     report_id: str
-    status: str  # "pending", "taking_action", "solved", "useless"
+    status: str
     admin_note: str = ""
     handled_by: str = "Admin"
 
 
 class ReviewActionPayload(BaseModel):
     username: str
-    action: str  # clear_cooldown, cooldown_4h, cooldown_12h, reset_strikes, warn_gc, kick
+    action: str
     note: str = ""
 
 
@@ -1456,12 +1509,17 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     if cmd in ("rateprofile", "rate"):
         if arg:
             return "⚠️ Usage: !rateprofile", None
-        now = time.time()
-        if profiles_col is not None:
-            cached = profiles_col.find_one({"_id": sender.lower()})
-            if cached and (now - float(cached.get("updated_at", 0))) < PROFILE_CACHE_TTL_SEC and cached.get("last_review"):
-                return cached["last_review"], None
-        return f"🔎 Checking {sender}'s profile & theme...", {"type": "rate_profile", "target": sender}
+        allowed, used_6h, retry_after = get_rate_profile_quota_status(sender)
+        if not allowed:
+            mins = max(1, (retry_after + 59) // 60)
+            hrs = mins // 60
+            rem_m = mins % 60
+            eta = f"{hrs}h {rem_m}m" if hrs else f"{rem_m}m"
+            return (
+                f"⏳ {sender}, you've used all {RATE_PROFILE_MAX_SUCCESS_USES}/{RATE_PROFILE_MAX_SUCCESS_USES} "
+                f"profile ratings for this 6h window. Try again in ~{eta}."
+            ), None
+        return f"🔎 Checking {sender}'s profile & theme... [{used_6h}/{RATE_PROFILE_MAX_SUCCESS_USES} used in 6h]", {"type": "rate_profile", "target": sender}
 
     if cmd == "auth":
         if not arg or config_col is None or not ADMIN_SECRET:
@@ -1855,7 +1913,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --red-dim: rgba(248, 113, 113, 0.14);
     --radius: 12px;
   }
-  * {
+- {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
@@ -2183,7 +2241,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </nav>
 
 <div class="wrap">
-  <!-- KPI SUMMARY -->
   <div class="kpi-grid">
     <div class="kpi"><div class="kpi-lbl">In GC</div><div class="kpi-val" id="kInGc">--</div></div>
     <div class="kpi"><div class="kpi-lbl">Active (7D)</div><div class="kpi-val" id="kActive">--</div></div>
@@ -2191,7 +2248,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="kpi"><div class="kpi-lbl">Removed/Left</div><div class="kpi-val" id="kRemoved" style="color:var(--red);">--</div></div>
   </div>
 
-  <!-- TAB 1: LEADERBOARD / ROSTER -->
   <section id="tabLeaderboard">
     <div class="card">
       <div class="card-header">
@@ -2250,7 +2306,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: ABOUT & PUBLIC COMMANDS -->
   <section id="tabAbout" class="hidden">
     <div class="card">
       <div class="card-title" style="margin-bottom:6px;">About Vinland AI</div>
@@ -2260,7 +2315,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card-title" style="margin-bottom:10px;">Public Commands</div>
       <div class="cmd-grid">
         <div class="cmd-item"><div class="cmd-syntax mono">!quest</div><div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div></div>
-        <div class="cmd-item"><div class="cmd-syntax mono">!rateprofile / !rate</div><div class="cmd-desc">Opens your profile &amp; top game stats in Plato and gives an honest theme + stats rating.</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!rateprofile / !rate</div><div class="cmd-desc">Opens your profile &amp; top game stats in Plato and gives an honest theme + stats rating (2 uses per 6h).</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!lasttop / !lastweek</div><div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div><div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div><div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div></div>
@@ -2275,7 +2330,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 3: ADMIN AUTH & CONTROLS -->
   <section id="tabAdmin" class="hidden">
     <div class="card auth-box" id="adminLoginCard">
       <div class="card-title">Admin Authentication</div>
@@ -2845,15 +2899,25 @@ def rate_profile_result(payload: ProfileRatingPayload, x_bot_secret: str = Heade
     username = (payload.username or "").lstrip("@").strip()
     if not username:
         raise HTTPException(status_code=400, detail="USERNAME REQUIRED")
+    now_ts = time.time()
     review_text = score_profile_review(username, payload.profile_data or {})
+    used_6h = record_successful_rate_profile_use(username, now_ts=now_ts)
     if profiles_col is not None:
         profiles_col.update_one(
             {"_id": username.lower()},
-            {"$set": {"username": username, "profile_data": payload.profile_data or {}, "last_review": review_text, "updated_at": time.time()}},
+            {
+                "$set": {
+                    "username": username,
+                    "profile_data": payload.profile_data or {},
+                    "last_review": review_text,
+                    "updated_at": now_ts,
+                }
+            },
             upsert=True,
         )
-    enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(review_text, use_prefix=False)})
-    return {"status": "ok", "review": review_text}
+    msg = f"{review_text} [{used_6h}/{RATE_PROFILE_MAX_SUCCESS_USES} in 6h]"
+    enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(msg, use_prefix=False)})
+    return {"status": "ok", "review": review_text, "used_in_6h": used_6h}
 
 
 @app.post("/api/admin/verify")
