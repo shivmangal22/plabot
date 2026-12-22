@@ -25,7 +25,6 @@ PREFIX = "!"
 BOT_TAG_PREFIX = "VinAI •"
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
 
-# Default limits (can be overridden live from the Admin Dashboard via MongoDB)
 DEFAULT_DAILY_AI_LIMIT = 40
 DEFAULT_DAILY_QUEST_USER_LIMIT = 4
 DEFAULT_QUEST_GLOBAL_COOLDOWN_SEC = 90.0
@@ -37,8 +36,8 @@ MAX_PAGINATED_PARTS = 6
 
 IST = timezone(timedelta(hours=5, minutes=30))
 FLUSH_INTERVAL_SEC = 60.0
+PROFILE_CACHE_TTL_SEC = 6 * 3600
 
-# --- AI Abuse & Spam Controls ---
 AI_ABUSE_STRIKE_LIMIT = 4
 AI_ABUSE_COOLDOWN_SEC = 4 * 3600
 SPAM_WINDOW_SEC = 8.0
@@ -171,26 +170,23 @@ COOLDOWN_SEC = 10.0
 active_host = {"device_id": None, "last_seen": 0.0, "status": "Idle"}
 HOST_TIMEOUT_SEC = 12.0
 
-# --- Dashboard Action Queue (picked up by client.py via /poll_actions or /event) ---
 action_queue_lock = threading.Lock()
 dashboard_action_queue: deque[dict] = deque(maxlen=30)
 
-# --- Live Termux Console Log Buffer (Admin-Only, holds 800 lines for full 450+ member scans) ---
 client_logs_lock = threading.Lock()
 client_logs: deque[dict] = deque(maxlen=800)
 _log_seq = 0
 
-# --- MongoDB Setup ---
 mongo_client = MongoClient(MONGO_URI) if MONGO_URI else None
 db = mongo_client["vinland_bot"] if mongo_client is not None else None
 config_col = db["config"] if db is not None else None
 members_col = db["members"] if db is not None else None
 reports_col = db["reports"] if db is not None else None
 ai_reviews_col = db["ai_reviews"] if db is not None else None
+profiles_col = db["profiles"] if db is not None else None
 
 DEFAULT_ADMINS = ["S_a_n_g_e_e", "Malloc", "VinlandBot"]
 
-# --- In-Memory Write Buffer & Scheduler Guards ---
 buffer_lock = threading.Lock()
 pending_updates: dict[str, dict] = {}
 last_flush_ts = time.time()
@@ -199,22 +195,18 @@ last_gotd_request_ts = 0.0
 last_quest_run_ts = 0.0
 reset_cycle_lock = threading.Lock()
 
-# --- Spam & Loop Tracking Locks ---
 spam_lock = threading.Lock()
 user_msg_times: dict[str, deque] = {}
 user_recent_words: dict[str, deque] = {}
 user_spam_warn_ts: dict[str, float] = {}
 user_ai_loop_hist: dict[str, deque] = {}
 
-# --- Per-User Daily AI Usage Cache (synced with MongoDB) ---
 ai_usage_lock = threading.Lock()
 ai_usage_cache: dict[str, tuple[str, int]] = {}
 
-# --- Per-User Daily !quest Usage Cache (synced with MongoDB, resets 5:30 AM IST) ---
 quest_usage_lock = threading.Lock()
 quest_usage_cache: dict[str, tuple[str, int]] = {}
 
-# --- Per-User Daily !report Usage Cache (synced with MongoDB, resets 5:30 AM IST) ---
 report_usage_lock = threading.Lock()
 report_usage_cache: dict[str, tuple[str, int]] = {}
 
@@ -394,7 +386,7 @@ def pop_dashboard_action() -> dict | None:
 def get_pending_actions_summary() -> list[str]:
     with action_queue_lock:
         return [
-            f"{a.get('type')}{': ' + a['targets'][0] if a.get('targets') else ': ' + a.get('game', '') if a.get('game') else ''}"
+            f"{a.get('type')}{': ' + a['targets'][0] if a.get('targets') else ': ' + a.get('target', '') if a.get('target') else ': ' + a.get('game', '') if a.get('game') else ''}"
             for a in dashboard_action_queue
         ]
 
@@ -798,8 +790,8 @@ def format_last_week_top10_message(snapshot: dict | None, announce: bool = False
         for i, e in enumerate(snapshot["entries"][:10], start=1)
     )
     if announce:
-        return f"🏆 Weekly msgs count Reset! 🔥 Last Week's Top 10 ({window}):\n\n{board}"
-    return f"🏆 Last Week's Top 10:\n\n{board}"
+        return f"🏆 Everyone's Weekly messages count Reset to 0!\nLast Week's Top 10 🔥 ({window}){board}"
+    return f"Last Week's Top 10🏆🔥\n\n{board}"
 
 
 def _queue_weekly_top10_announcement(snapshot: dict):
@@ -1114,6 +1106,53 @@ def get_inactive_users(min_msgs: int = 1) -> list[tuple[str, int, float]]:
     return inactive
 
 
+def _deterministic_profile_score(username: str, p: dict) -> str:
+    wins = int(p.get("wins") or 0)
+    age_days = int(p.get("age_days") or 0)
+    aura = int(p.get("aura") or 0)
+    has_banner = bool(p.get("has_banner"))
+    has_bio = bool(p.get("bio"))
+    games = p.get("top_games") or []
+    theme_pts = min(10, 5 + (2 if has_banner else 0) + (1 if has_bio else 0) + (2 if aura >= 5000 else 1 if aura >= 1000 else 0))
+    stats_pts = min(10, max(3, (wins // 400) + (len(games) * 2)))
+    top_str = ", ".join(f"{g.get('game')} L{g.get('level', '?')}" for g in games[:3]) or "no game rows read"
+    return (
+        f"🎨 {username} Rate: Theme {theme_pts}/10 • Stats {stats_pts}/10\n"
+        f"Wins {wins} • Age {age_days}d • Aura {aura}\n"
+        f"Top: {top_str} — honest take: solid grind, keep it clean."
+    )
+
+
+def score_profile_review(username: str, p: dict) -> str:
+    games_txt = "; ".join(
+        f"{g.get('game')} (Lv.{g.get('level', '?')}, P:{g.get('played', '?')}, W:{g.get('won', '?')})"
+        for g in (p.get("top_games") or [])[:5]
+    ) or "none"
+    prompt = (
+        f"Give a candid, honest, punchy 1-2 line Plato profile & theme review (max 210 chars, no markdown, no code blocks) "
+        f"for @{username}. Data: wins={p.get('wins', 0)}, age_days={p.get('age_days', 0)}, aura={p.get('aura', 0)}, "
+        f"banner={p.get('has_banner', False)}, bio={p.get('bio', '')!r}, top_games={games_txt!r}. "
+        f"Include Theme X/10 and Stats Y/10."
+    )
+    if os.getenv("GEMINI_API_KEY"):
+        for model_name in GEMINI_MODELS:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=STRICT_SYSTEM_INSTRUCTION,
+                        max_output_tokens=90,
+                        temperature=0.65,
+                    ),
+                )
+                if resp.text and not contains_sensitive_leak(resp.text):
+                    return resp.text.strip()[:225]
+            except Exception:
+                continue
+    return _deterministic_profile_score(username, p)[:225]
+
+
 class ChatEvent(BaseModel):
     device_id: str
     sender: str
@@ -1125,6 +1164,12 @@ class MemberSyncPayload(BaseModel):
     device_id: str
     members: list[str]
     is_complete: bool = True
+
+
+class ProfileRatingPayload(BaseModel):
+    device_id: str = ""
+    username: str
+    profile_data: dict = {}
 
 
 class LogEntry(BaseModel):
@@ -1407,6 +1452,16 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
     parts = body.split(" ", 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("rateprofile", "rate"):
+        if arg:
+            return "⚠️ Usage: !rateprofile", None
+        now = time.time()
+        if profiles_col is not None:
+            cached = profiles_col.find_one({"_id": sender.lower()})
+            if cached and (now - float(cached.get("updated_at", 0))) < PROFILE_CACHE_TTL_SEC and cached.get("last_review"):
+                return cached["last_review"], None
+        return f"🔎 Checking {sender}'s profile & theme...", {"type": "rate_profile", "target": sender}
 
     if cmd == "auth":
         if not arg or config_col is None or not ADMIN_SECRET:
@@ -1732,7 +1787,7 @@ def process_command(sender: str, text: str) -> tuple[str | None, dict | None]:
             return "⚠️ Usage: !help", None
         return (
             " Commands: "
-            "!quest, !lasttop, !report, !checkreport, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n"
+            "!quest, !rateprofile, !lasttop, !report, !checkreport, !limit, !ai, !roast, !ship, !rizzcheck, !top, !stats\n\n"
             "💎Admins: !treports, !setquest, !gotd, !cgame, !accfrs, !invite"
         ), None
 
@@ -2205,6 +2260,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card-title" style="margin-bottom:10px;">Public Commands</div>
       <div class="cmd-grid">
         <div class="cmd-item"><div class="cmd-syntax mono">!quest</div><div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!rateprofile / !rate</div><div class="cmd-desc">Opens your profile &amp; top game stats in Plato and gives an honest theme + stats rating.</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!lasttop / !lastweek</div><div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div><div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div><div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div></div>
@@ -2231,7 +2287,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
 
     <div id="adminPanel" class="hidden">
-      <!-- BRIDGE & QUICK ACTIONS -->
       <div class="card">
         <div class="card-header">
           <div>
@@ -2252,7 +2307,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- ADMIN REVIEWS: AI ABUSE, LOOPS & SPAM (STACKED CARDS) -->
       <div class="card">
         <div class="card-header">
           <div>
@@ -2266,7 +2320,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- LIVE TERMUX CONSOLE LOGS -->
       <div class="term-shell">
         <div class="term-topbar">
           <div class="term-dots">
@@ -2292,7 +2345,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="term-body" id="termBody"><div style="color:#4d735e;">[awaiting stream from Termux bridge...]</div></div>
       </div>
 
-      <!-- ANNOUNCE & CUSTOM GAME -->
       <div class="grid-2">
         <div class="card">
           <div class="card-header"><div><div class="card-title">Send Announcement as Bot</div><div class="card-sub">Posts directly to the GC via your phone bridge</div></div></div>
@@ -2314,7 +2366,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- DAILY QUEST CONTROL -->
       <div class="card">
         <div class="card-header"><div><div class="card-title">Daily Quest Control</div><div class="card-sub">Resets automatically at 5:30AM IST</div></div></div>
         <div id="questStatus" class="banner">No quest set for today</div>
@@ -2328,7 +2379,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- HOURLY GOTD & RUNTIME SETTINGS -->
       <div class="grid-2">
         <div class="card">
           <div class="card-header"><div><div class="card-title">Hourly Game of the Day (!gotd)</div><div class="card-sub">Auto-creates every hour at N:00 IST</div></div></div>
@@ -2354,7 +2404,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- RESET LIMITS -->
       <div class="card">
         <div class="card-header"><div><div class="card-title">Reset Daily User Limits</div><div class="card-sub">Clears daily !ai, !quest, and/or !report usage counters</div></div></div>
         <div class="form-row">
@@ -2364,7 +2413,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- PLAYER REPORTS QUEUE -->
       <div class="card">
         <div class="card-header">
           <div><div class="card-title">Player Reports Queue</div><div class="card-sub" id="reportsMeta">Loading reports...</div></div>
@@ -2380,7 +2428,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- ACCESS CONTROL -->
       <div class="card">
         <div class="card-header"><div><div class="card-title">Access Control • Admins &amp; Whitelist</div><div class="card-sub">Whitelisted members are protected from inactive kicks</div></div></div>
         <div class="form-row" style="margin-bottom:10px;">
@@ -2395,7 +2442,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 </div>
 
-<!-- REPORT DETAIL MODAL -->
 <div id="reportModal" class="hidden" onclick="if(event.target===this) closeReportModal()" style="position:fixed; inset:0; background:rgba(0,0,0,0.72); z-index:999; display:flex; align-items:center; justify-content:center; padding:16px;">
   <div class="card" style="width:100%; max-width:520px; margin:0; border-color:var(--border-strong);">
     <div class="card-header"><div><div class="card-title mono" id="rmId">RPT-0000</div><div class="card-sub" id="rmTime">Filed --</div></div><button class="btn btn-secondary btn-sm" onclick="closeReportModal()">Close</button></div>
@@ -2727,7 +2773,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const aiCell = isAdmin ? `<td class="mono">${m.ai_used || 0}/${aiLim}</td>` : '';
       const qCell = isAdmin ? `<td class="mono">${m.quest_used || 0}/${qLim}</td>` : '';
       const spCell = isAdmin ? `<td>${m.spam_warnings || 0}</td>` : '';
-      return `<tr style="${!inGc ? 'opacity:0.65;' : ''}"><td class="sticky-col"><span style="color:var(--text-muted); margin-right:6px;">${String(i + 1).padStart(2, '0')}</span><strong>${m.username}</strong></td><td>${statusBadge}</td><td>${roleBadge}</td><td><strong>${m.weekly_msgs}</strong></td><td>${m.total_msgs}</td>${aiCell}${qCell}${spCell}<td style="color:var(--text-muted);">${timeAgo(m.last_seen)}</td>${actionCell}</tr>`;
+      return `<tr style="${!inGc ? 'opacity:0.65;' : ''}"><td class="sticky-col"><span style="color:var(--text-muted); margin-right:6px;">${String(i + 1).padStart(2, '0')}</span><strong>${m.username}</strong></td><td>${statusBadge}</td><td>${roleBadge}</td><td><strong>${m.weekly_msgs}</strong></td><td>${m.total_msgs}</td>${aiCell}${qCell}${spCell}<td style="color:var(--text-muted);">${timeAgo(m.last_seen)}</td>${actionCell}</td></tr>`;
     }).join('');
   }
   async function triggerAction(type, extra = {}) {
@@ -2787,6 +2833,27 @@ def health():
         "tracked_members_in_gc": tracked,
         "buffered_users": len(pending_updates),
     }
+
+
+@app.post("/rate_profile_result")
+def rate_profile_result(payload: ProfileRatingPayload, x_bot_secret: str = Header(default="")):
+    if BOT_SECRET and x_bot_secret != BOT_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid secret")
+    if payload.device_id:
+        active_host["device_id"] = payload.device_id
+        active_host["last_seen"] = time.time()
+    username = (payload.username or "").lstrip("@").strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="USERNAME REQUIRED")
+    review_text = score_profile_review(username, payload.profile_data or {})
+    if profiles_col is not None:
+        profiles_col.update_one(
+            {"_id": username.lower()},
+            {"$set": {"username": username, "profile_data": payload.profile_data or {}, "last_review": review_text, "updated_at": time.time()}},
+            upsert=True,
+        )
+    enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(review_text, use_prefix=False)})
+    return {"status": "ok", "review": review_text}
 
 
 @app.post("/api/admin/verify")
