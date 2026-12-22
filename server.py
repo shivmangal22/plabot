@@ -1,3 +1,4 @@
+import base64
 import os
 import random
 import re
@@ -1159,51 +1160,59 @@ def get_inactive_users(min_msgs: int = 1) -> list[tuple[str, int, float]]:
     return inactive
 
 
-def _deterministic_profile_score(username: str, p: dict) -> str:
-    wins = int(p.get("wins") or 0)
-    age_days = int(p.get("age_days") or 0)
+def _deterministic_theme_score(username: str, p: dict) -> str:
     aura = int(p.get("aura") or 0)
     has_banner = bool(p.get("has_banner"))
     has_bio = bool(p.get("bio"))
-    games = p.get("top_games") or []
-    theme_pts = min(10, 5 + (2 if has_banner else 0) + (1 if has_bio else 0) + (2 if aura >= 5000 else 1 if aura >= 1000 else 0))
-    stats_pts = min(10, max(3, (wins // 400) + (len(games) * 2)))
-    top_str = ", ".join(f"{g.get('game')} L{g.get('level', '?')}" for g in games[:3]) or "no game rows read"
-    return (
-        f"🎨 {username} Rate: Theme {theme_pts}/10 • Stats {stats_pts}/10\n"
-        f"Wins {wins} • Age {age_days}d • Aura {aura}\n"
-        f"Top: {top_str} — honest take: solid grind, keep it clean."
+    pts = min(
+        10,
+        4
+        + (3 if has_banner else 0)
+        + (2 if aura >= 5000 else 1 if aura >= 1000 else 0)
+        + (1 if has_bio else 0),
     )
+    vibe = (
+        "cohesive & loud"
+        if has_banner and aura >= 5000
+        else "clean dark-mode mix"
+        if has_banner
+        else "minimalist default"
+    )
+    return f"🎨 {username} Theme {pts}/10 — {vibe}. Use !rateprofile when chat is calm."
 
 
-def score_profile_review(username: str, p: dict) -> str:
-    games_txt = "; ".join(
-        f"{g.get('game')} (Lv.{g.get('level', '?')}, P:{g.get('played', '?')}, W:{g.get('won', '?')})"
-        for g in (p.get("top_games") or [])[:5]
-    ) or "none"
+def score_profile_review(username: str, p: dict, image_b64: str = "") -> str:
     prompt = (
-        f"Give a candid, honest, punchy 1-2 line Plato profile & theme review (max 210 chars, no markdown, no code blocks) "
-        f"for @{username}. Data: wins={p.get('wins', 0)}, age_days={p.get('age_days', 0)}, aura={p.get('aura', 0)}, "
-        f"banner={p.get('has_banner', False)}, bio={p.get('bio', '')!r}, top_games={games_txt!r}. "
-        f"Include Theme X/10 and Stats Y/10."
+        f"Rate ONLY the visual theme & aesthetic (banner, avatar, aura/frame vibe, color harmony) for @{username}. "
+        f"Keep stats to at most a tiny side note (do NOT write a stats review). "
+        f"Output 1-2 punchy lines (max 210 chars, no markdown, no code blocks) with Theme X/10 and remind users to use !rateprofile during calm chat. "
+        f"Signals: has_banner={p.get('has_banner', False)}, aura={p.get('aura', 0)}, wins={p.get('wins', 0)}."
     )
+    contents: list = [prompt]
+    if image_b64:
+        try:
+            img_bytes = base64.b64decode(image_b64)
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+        except Exception:
+            pass
+
     if os.getenv("GEMINI_API_KEY"):
         for model_name in GEMINI_MODELS:
             try:
                 resp = client.models.generate_content(
                     model=model_name,
-                    contents=prompt,
+                    contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=STRICT_SYSTEM_INSTRUCTION,
-                        max_output_tokens=90,
-                        temperature=0.65,
+                        max_output_tokens=95,
+                        temperature=0.7,
                     ),
                 )
                 if resp.text and not contains_sensitive_leak(resp.text):
                     return resp.text.strip()[:225]
             except Exception:
                 continue
-    return _deterministic_profile_score(username, p)[:225]
+    return _deterministic_theme_score(username, p)[:225]
 
 
 class ChatEvent(BaseModel):
@@ -1222,7 +1231,9 @@ class MemberSyncPayload(BaseModel):
 class ProfileRatingPayload(BaseModel):
     device_id: str = ""
     username: str
+    status: str = "ok"
     profile_data: dict = {}
+    image_b64: str = ""
 
 
 class LogEntry(BaseModel):
@@ -1913,7 +1924,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     --red-dim: rgba(248, 113, 113, 0.14);
     --radius: 12px;
   }
-- {
+  *, *::before, *::after {
     box-sizing: border-box;
     margin: 0;
     padding: 0;
@@ -2315,7 +2326,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card-title" style="margin-bottom:10px;">Public Commands</div>
       <div class="cmd-grid">
         <div class="cmd-item"><div class="cmd-syntax mono">!quest</div><div class="cmd-desc">Creates today's daily quest game in the GC and auto-resigns when started. Daily limit &amp; cooldown apply (resets 5:30 AM IST).</div></div>
-        <div class="cmd-item"><div class="cmd-syntax mono">!rateprofile / !rate</div><div class="cmd-desc">Opens your profile &amp; top game stats in Plato and gives an honest theme + stats rating (2 uses per 6h).</div></div>
+        <div class="cmd-item"><div class="cmd-syntax mono">!rateprofile / !rate</div><div class="cmd-desc">Opens your profile &amp; theme in Plato and gives an honest visual theme rating (2 uses per 6h).</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!lasttop / !lastweek</div><div class="cmd-desc">Shows the saved Top 10 weekly yappers from the most recent Tuesday 5:00 PM IST reset.</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!report @user reason:&lt;issue&gt;</div><div class="cmd-desc">Files a report against a member and returns a unique Report ID (e.g. RPT-1001). Max 3/day per user (resets 5:30 AM IST).</div></div>
         <div class="cmd-item"><div class="cmd-syntax mono">!checkreport &lt;report_id&gt;</div><div class="cmd-desc">Checks the live status and admin action note for a filed report (e.g. !checkreport RPT-1001).</div></div>
@@ -2459,10 +2470,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <div class="card-header"><div><div class="card-title">Reset Daily User Limits</div><div class="card-sub">Clears daily !ai, !quest, and/or !report usage counters</div></div></div>
+        <div class="card-header"><div><div class="card-title">Reset Daily User Limits</div><div class="card-sub">Clears daily !ai, !quest, !report, and/or !rateprofile (6h) usage</div></div></div>
         <div class="form-row">
           <input type="text" id="resetUser" placeholder="Username (leave blank for ALL users)">
-          <select id="resetKind"><option value="all">AI + Quest + Report Limits</option><option value="both">AI + Quest Limits</option><option value="ai">AI Limit Only</option><option value="quest">Quest Limit Only</option><option value="report">Report Limit Only</option></select>
+          <select id="resetKind">
+            <option value="all">AI + Quest + Report + RateProfile Limits</option>
+            <option value="rateprofile">RateProfile (6h Quota) Only</option>
+            <option value="both">AI + Quest Limits</option>
+            <option value="ai">AI Limit Only</option>
+            <option value="quest">Quest Limit Only</option>
+            <option value="report">Report Limit Only</option>
+          </select>
           <button class="btn btn-amber" onclick="resetLimits()">Reset Limits</button>
         </div>
       </div>
@@ -2899,8 +2917,21 @@ def rate_profile_result(payload: ProfileRatingPayload, x_bot_secret: str = Heade
     username = (payload.username or "").lstrip("@").strip()
     if not username:
         raise HTTPException(status_code=400, detail="USERNAME REQUIRED")
+
+    if payload.status == "missed_avatar":
+        excuse = (
+            f"Oof @{username}, chat scrolled too fast and I missed your pfp! "
+            f"Ask everyone to pause chat for 4-5s, then try !rateprofile again."
+        )
+        enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(excuse, use_prefix=False)})
+        return {"status": "missed_avatar", "review": excuse}
+
     now_ts = time.time()
-    review_text = score_profile_review(username, payload.profile_data or {})
+    review_text = score_profile_review(
+        username,
+        payload.profile_data or {},
+        image_b64=payload.image_b64 or "",
+    )
     used_6h = record_successful_rate_profile_use(username, now_ts=now_ts)
     if profiles_col is not None:
         profiles_col.update_one(
@@ -3135,30 +3166,45 @@ def api_admin_reset_limits(payload: ResetLimitsPayload, x_admin_secret: str = He
         unset_fields["report_daily_used"] = 0
         unset_fields["report_day_key"] = ""
 
-    if payload.scope == "all" or not payload.target.strip():
-        members_col.update_many({}, {"$set": unset_fields})
-        if payload.kind in ("ai", "both", "all"):
-            with ai_usage_lock:
-                ai_usage_cache.clear()
-        if payload.kind in ("quest", "both", "all"):
-            with quest_usage_lock:
-                quest_usage_cache.clear()
-        if payload.kind in ("report", "all"):
-            with report_usage_lock:
-                report_usage_cache.clear()
-        return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for ALL users"}
+    target_all = payload.scope == "all" or not payload.target.strip()
+    if unset_fields:
+        if target_all:
+            members_col.update_many({}, {"$set": unset_fields})
+        else:
+            members_col.update_one({"_id": payload.target.lstrip("@").strip().lower()}, {"$set": unset_fields})
 
-    key = payload.target.lstrip("@").strip().lower()
-    members_col.update_one({"_id": key}, {"$set": unset_fields})
     if payload.kind in ("ai", "both", "all"):
         with ai_usage_lock:
-            ai_usage_cache.pop(key, None)
+            if target_all:
+                ai_usage_cache.clear()
+            else:
+                ai_usage_cache.pop(payload.target.lstrip("@").strip().lower(), None)
     if payload.kind in ("quest", "both", "all"):
         with quest_usage_lock:
-            quest_usage_cache.pop(key, None)
+            if target_all:
+                quest_usage_cache.clear()
+            else:
+                quest_usage_cache.pop(payload.target.lstrip("@").strip().lower(), None)
     if payload.kind in ("report", "all"):
         with report_usage_lock:
-            report_usage_cache.pop(key, None)
+            if target_all:
+                report_usage_cache.clear()
+            else:
+                report_usage_cache.pop(payload.target.lstrip("@").strip().lower(), None)
+
+    if payload.kind in ("rateprofile", "all") and profiles_col is not None:
+        if target_all:
+            profiles_col.update_many({}, {"$set": {"success_uses_ts": []}})
+            with rate_profile_lock:
+                user_rate_profile_success_ts.clear()
+        else:
+            key = payload.target.lstrip("@").strip().lower()
+            profiles_col.update_one({"_id": key}, {"$set": {"success_uses_ts": []}})
+            with rate_profile_lock:
+                user_rate_profile_success_ts.pop(key, None)
+
+    if target_all:
+        return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for ALL users"}
     return {"status": "ok", "message": f"Reset {payload.kind.upper()} limits for {payload.target}"}
 
 
