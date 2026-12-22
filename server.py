@@ -667,11 +667,11 @@ def get_report_counts() -> dict:
     }
 
 
-def paginate_reply(raw_text: str) -> list[str]:
+def paginate_reply(raw_text: str, use_prefix: bool = False) -> list[str]:
     if not raw_text:
         return []
 
-    prefix = f"{BOT_TAG_PREFIX} "
+    prefix = f"{BOT_TAG_PREFIX} " if use_prefix else ""
     single_limit = MAX_MSG_CHARS - len(prefix)
     multi_limit = MAX_MSG_CHARS - len(prefix) - 7
 
@@ -803,7 +803,7 @@ def format_last_week_top10_message(snapshot: dict | None, announce: bool = False
 
 
 def _queue_weekly_top10_announcement(snapshot: dict):
-    pages = paginate_reply(format_last_week_top10_message(snapshot, announce=True))
+    pages = paginate_reply(format_last_week_top10_message(snapshot, announce=True), use_prefix=False)
     if pages:
         enqueue_dashboard_action({"type": "announce", "messages": pages})
 
@@ -1974,6 +1974,54 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .last-top-rank { font-size: 0.7rem; font-weight: 700; color: var(--amber); }
   .last-top-name { font-size: 0.85rem; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .last-top-count { font-size: 0.75rem; color: var(--accent); font-weight: 600; }
+  .review-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .review-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .review-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .review-user {
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .review-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+  .review-sample {
+    font-size: 0.83rem;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    word-break: break-word;
+  }
+  .mod-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
   .status-pill {
     display: inline-flex; align-items: center; gap: 6px;
     font-size: 0.76rem; font-weight: 600; padding: 4px 10px;
@@ -2058,7 +2106,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .log-msg.ACT { color: #bae6fd; }
   .term-cursor { display: inline-block; width: 7px; height: 13px; background: #34d399; margin-left: 4px; vertical-align: middle; animation: termBlink 1s step-end infinite; }
   @keyframes termBlink { 50% { opacity: 0; } }
-  .mod-btns { display: flex; flex-wrap: wrap; gap: 4px; }
 </style>
 </head>
 <body>
@@ -2205,29 +2252,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- ADMIN REVIEWS: AI ABUSE, LOOPS & SPAM -->
+      <!-- ADMIN REVIEWS: AI ABUSE, LOOPS & SPAM (STACKED CARDS) -->
       <div class="card">
         <div class="card-header">
           <div>
             <div class="card-title">Admin Reviews • AI Abuse, Loops &amp; Spam</div>
-            <div class="card-sub" id="reviewsMeta">4 warnings max → 4h AI cooldown • burst &amp; 1-word spam logged</div>
+            <div class="card-sub" id="reviewsMeta">4 warnings max → 4h AI cooldown • resets (0/0) auto-hidden</div>
           </div>
           <button class="btn btn-secondary btn-sm" onclick="loadReviews()">Refresh</button>
         </div>
-        <div class="table-scroll" style="max-height:360px;">
-          <table>
-            <thead>
-              <tr>
-                <th class="sticky-col">User</th>
-                <th>Strikes</th>
-                <th>Spam Warns</th>
-                <th>AI Cooldown</th>
-                <th>Latest Question / Flag</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody id="reviewRows"></tbody>
-          </table>
+        <div class="review-list" id="reviewList">
+          <div style="color:var(--text-muted); font-size:0.84rem;">No active AI abuse or spam reviews.</div>
         </div>
       </div>
 
@@ -2403,6 +2438,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (rem <= 0) return 'None';
     return `${Math.floor(rem / 3600)}h ${Math.floor((rem % 3600) / 60)}m`;
   }
+  function isReviewActive(r) {
+    const strikes = Number(r.strikes || 0);
+    const spamWarns = Number(r.spam_warnings || 0);
+    const cdRem = Math.floor((r.ai_cooldown_until || 0) - Date.now() / 1000);
+    return strikes > 0 || spamWarns > 0 || cdRem > 0;
+  }
   function renderLastTop() {
     const snap = stateData.last_week_top10;
     const meta = document.getElementById('lastTopMeta');
@@ -2435,35 +2476,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const res = await fetch('/api/admin/reviews', { headers: getHeaders() });
       if (!res.ok) return;
       const data = await res.json();
-      reviewsData = data.reviews || [];
+      reviewsData = (data.reviews || []).filter(isReviewActive);
       renderReviews();
     } catch (e) {}
   }
   function renderReviews() {
-    const tbody = document.getElementById('reviewRows');
-    if (!reviewsData.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--text-muted);">No AI abuse or spam reviews</td></tr>';
+    const list = document.getElementById('reviewList');
+    const active = reviewsData.filter(isReviewActive);
+    document.getElementById('reviewsMeta').textContent =
+      `4 warnings max → 4h AI cooldown • ${active.length} active review(s) (0/0 hidden)`;
+    if (!active.length) {
+      list.innerHTML = '<div style="color:var(--text-muted); font-size:0.84rem;">No active AI abuse or spam reviews.</div>';
       return;
     }
-    tbody.innerHTML = reviewsData.map(r => {
+    list.innerHTML = active.map(r => {
       const qs = Array.isArray(r.questions) ? r.questions : [];
-      const latest = qs.length ? qs[qs.length - 1].text : (r.last_spam_reason || '—');
+      const latest = qs.length ? qs[qs.length - 1].text : (r.last_spam_reason || 'No sample recorded');
+      const cdText = fmtCooldown(r.ai_cooldown_until);
       const u = escHtml(r.username || '');
-      return `<tr>
-        <td class="sticky-col"><strong>${u}</strong></td>
-        <td><span class="badge adm">${r.strikes || 0}</span></td>
-        <td>${r.spam_warnings || 0}</td>
-        <td class="mono">${fmtCooldown(r.ai_cooldown_until)}</td>
-        <td style="max-width:240px; overflow:hidden; text-overflow:ellipsis;" title="${escHtml(latest)}">${escHtml(latest)}</td>
-        <td><div class="mod-btns">
-          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','clear_cooldown')">Clear CD</button>
-          <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_4h')">+4h CD</button>
-          <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_12h')">+12h CD</button>
-          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','reset_strikes')">Reset</button>
-          <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','warn_gc')">Warn GC</button>
-          <button class="btn btn-danger btn-sm" onclick="runReviewAction('${u}','kick')">Kick</button>
-        </div></td>
-      </tr>`;
+      return `
+        <div class="review-card">
+          <div class="review-summary">
+            <div class="review-user">${u}</div>
+            <div class="review-stats">
+              <span class="badge adm">Strikes: ${r.strikes || 0}</span>
+              <span class="badge idle">Spam Warns: ${r.spam_warnings || 0}</span>
+              <span class="badge ${cdText !== 'None' ? 'rem' : 'wl'}">AI CD: ${cdText}</span>
+            </div>
+          </div>
+          <div class="review-sample"><strong>Latest Q/Flag:</strong> ${escHtml(latest)}</div>
+          <div class="mod-btns">
+            <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','clear_cooldown')">Clear CD</button>
+            <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_4h')">+4h CD</button>
+            <button class="btn btn-amber btn-sm" onclick="runReviewAction('${u}','cooldown_12h')">+12h CD</button>
+            <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','reset_strikes')">Reset</button>
+            <button class="btn btn-secondary btn-sm" onclick="runReviewAction('${u}','warn_gc')">Warn GC</button>
+            <button class="btn btn-danger btn-sm" onclick="runReviewAction('${u}','kick')">Kick</button>
+          </div>
+        </div>
+      `;
     }).join('');
   }
   async function runReviewAction(username, action) {
@@ -2813,8 +2864,18 @@ def api_admin_reviews(x_admin_secret: str = Header(default="")):
     verify_admin_token(x_admin_secret)
     if ai_reviews_col is None:
         return {"reviews": []}
+    now = time.time()
     docs = list(
-        ai_reviews_col.find({}, {"_id": 0})
+        ai_reviews_col.find(
+            {
+                "$or": [
+                    {"strikes": {"$gt": 0}},
+                    {"spam_warnings": {"$gt": 0}},
+                    {"ai_cooldown_until": {"$gt": now}},
+                ]
+            },
+            {"_id": 0},
+        )
         .sort([("ai_cooldown_until", -1), ("strikes", -1), ("spam_warnings", -1)])
         .limit(200)
     )
@@ -2853,7 +2914,7 @@ def api_admin_reviews_action(payload: ReviewActionPayload, x_admin_secret: str =
 
     if act == "warn_gc":
         msg = payload.note.strip() or f"⚠️ Admin warning for {target}: keep AI prompts & chat messages respectful and spam-free."
-        enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(msg)})
+        enqueue_dashboard_action({"type": "announce", "messages": paginate_reply(msg, use_prefix=False)})
         return {"status": "ok", "message": f"Queued GC warning for {target}"}
 
     if act == "kick":
@@ -2891,7 +2952,7 @@ def api_admin_action(payload: AdminActionPayload, x_admin_secret: str = Header(d
         msg = payload.message.strip()
         if not msg:
             raise HTTPException(status_code=400, detail="MESSAGE REQUIRED")
-        pages = paginate_reply(msg)
+        pages = paginate_reply(msg, use_prefix=False)
         enqueue_dashboard_action({"type": "announce", "messages": pages})
         return {"status": "ok", "message": "Queued announcement to GC"}
 
@@ -3282,7 +3343,7 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
     if not event.is_trigger:
         non_trigger_parts = [p for p in (spam_warn, gotd_msg) if p]
         if non_trigger_parts:
-            paginated = paginate_reply("\n".join(non_trigger_parts))
+            paginated = paginate_reply("\n".join(non_trigger_parts), use_prefix=False)
             return {
                 "reply": paginated[0] if paginated else None,
                 "replies": paginated,
@@ -3297,13 +3358,23 @@ def handle_event(event: ChatEvent, x_bot_secret: str = Header(default="")):
     raw_reply, action = process_command(event.sender, event.text)
     final_action = action or scheduled_action
 
+    cmd_body = event.text[len(PREFIX):].strip().split(" ", 1)[0].lower() if event.text.startswith(PREFIX) else ""
+    is_ai_reply = bool(
+        raw_reply
+        and (
+            (not event.text.startswith(PREFIX) and any(f"@{a}" in event.text.lower() for a in BOT_ALIASES))
+            or cmd_body in ("ai", "roast", "rizzcheck", *BOT_ALIASES)
+        )
+    )
+
     reply_parts = [p for p in (spam_warn, raw_reply, gotd_msg) if p]
     combined_reply = "\n".join(reply_parts)
 
     if not combined_reply and not final_action:
         return {"reply": None, "replies": [], "action": None, "status": "ignored"}
 
-    paginated = paginate_reply(combined_reply) if combined_reply else []
+    use_prefix = is_ai_reply and not spam_warn and not gotd_msg
+    paginated = paginate_reply(combined_reply, use_prefix=use_prefix) if combined_reply else []
     if combined_reply:
         chat_history.append(f"{BOT_NAME}: {combined_reply}")
 
